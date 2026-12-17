@@ -1,28 +1,28 @@
 # -*- coding: utf-8 -*-
 """
-스탁론 RMS 종목 리스크 실시간 심사 대시보드 v3.3 (모바일·외부접속 최적화 + 조회종목 직접대상 기사 정밀필터)
+스탁론 RMS 종목 리스크 실시간 심사 대시보드 v3.5
 - 반영 기준:
   1) [2025.01 관계기관 합동] 상장폐지 제도 개선방안 (2026~2029 시총/매출 단계별 상향, 2회 연속 감사의견 미달 즉시상폐,
      해소 시 실질심사, 분할재상장 존속법인 심사, 형식·실질 병행심사 및 개선기간/심의단계 축소)
   2) [2026.12] 스탁론 리스크관리 방안 (100% 상품 시총 1,000억↑, 3단계 심사체계: 절대불가 8개 / 허용요건(담보·인출) /
-     담당자판단 8개 중 3개↑ 불가 / 개인별 한도 0·3·6억)
+     담당자판단 7개 중 3개↑ 불가)
   3) [KRX 한국거래소 상장규정] 코스피(제47·48·49조) / 코스닥(제53·54·56조) 관리종목 편입 및 상장폐지 실질심사 분류기준
      + 2026.02/05 개혁방안(동전주 1,000원↓, 반기 완전자본잠식, 1년 누적벌점 10점↑, 하반기 시총 상향 및 2026.12 이익면제 참고)
 - 실시간 파싱 출처:
   * 네이버증권: 시세, 업종, 전일 시가총액(전일종가×상장주식수), 전일종가, 5일평균거래량·거래대금, 10일이평선·변동성, PER, 12M FWD PER, 연간/분기 재무
   * Open DART: 5개년 사업보고서 정밀 재무(매출·영업이익·법인세차감전손익·순이익·자본금·자본총계·자본잠식률),
-               최근 2개년 감사의견 연속 미달 여부, 관리/환기/상폐/분할 공시, 최대주주 담보·변경, 전환사채(CB), 최근 2년 벌점·소송
+               최근 2개년 감사의견 연속 미달 여부, 관리/환기/상폐/분할 공시, 최대주주 담보·변경, 전환사채(CB), 최근 2년 누적벌점(공시원문 추출)·소송
+               (미조회 시 자동 알림 팝업)
   * 중요이슈 뉴스: 네이버증권 종목뉴스 + 구글뉴스 RSS(intitle) 실시간 파싱 (본문 단순언급·시황묶음·타사비교 제외, 조회종목 직접대상 기사만 엄선)
 
 실행 방법:
-  python -m pip install streamlit requests beautifulsoup4 pandas openpyxl lxml plotly gspread google-auth
-  python -m streamlit run rms_dashboard_2026-v9.py --server.address 0.0.0.0 --server.port 8501
+  python -m pip install streamlit requests beautifulsoup4 pandas lxml plotly
+  python -m streamlit run app.py
 """
 
 import io
 import os
 import re
-import json
 import time
 import zipfile
 import datetime
@@ -38,13 +38,6 @@ import numpy as np
 from bs4 import BeautifulSoup
 import streamlit as st
 import plotly.graph_objects as go
-
-try:
-    import gspread
-    from google.oauth2.service_account import Credentials
-    HAS_GSPREAD = True
-except ImportError:
-    HAS_GSPREAD = False
 
 warnings.filterwarnings("ignore")
 
@@ -177,12 +170,40 @@ st.markdown("""
         color: var(--text-color) !important;
     }
 
-    /* 상단 빠른 검색 카드 (모바일·PC 공통) */
+    /* 상단 빠른 검색 카드 및 최근 검색종목 10개 한줄 나열 */
+    .recent-stocks-label {
+        font-size: 0.82rem;
+        font-weight: 700;
+        color: var(--text-color);
+        opacity: 0.85;
+        margin: 2px 0 4px 2px;
+    }
+    .element-container:has(.recent-stocks-marker) + .element-container div[data-testid="stHorizontalBlock"] {
+        display: flex !important;
+        flex-wrap: nowrap !important;
+        overflow-x: auto !important;
+        gap: 6px !important;
+        padding-bottom: 4px !important;
+        align-items: center !important;
+    }
+    .element-container:has(.recent-stocks-marker) + .element-container div[data-testid="stHorizontalBlock"] > div[data-testid="column"],
+    .element-container:has(.recent-stocks-marker) + .element-container div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] {
+        flex: 0 0 auto !important;
+        width: auto !important;
+        min-width: fit-content !important;
+    }
+    .element-container:has(.recent-stocks-marker) + .element-container button {
+        white-space: nowrap !important;
+        padding: 4px 11px !important;
+        min-height: 32px !important;
+        font-size: 0.82rem !important;
+        border-radius: 16px !important;
+    }
     .quick-search-hint {
         font-size: 0.82rem;
         color: var(--text-color);
         opacity: 0.78;
-        margin-top: -6px;
+        margin-top: 2px;
         margin-bottom: 10px;
     }
 
@@ -258,7 +279,6 @@ def get_secret_or_env(key, default=""):
 
 
 DEFAULT_DART_KEY = str(get_secret_or_env("DART_API_KEY", "7425bf30e1b98876dd10756d330f90b183973553"))
-DEFAULT_GSHEET_URL = str(get_secret_or_env("DEFAULT_GSHEET_URL", ""))
 APP_ACCESS_PASSWORD = str(get_secret_or_env("APP_PASSWORD", "")).strip()
 
 # [2025.01 상장폐지 제도 개선방안] 2026~2029 연도별 시가총액·매출액 강화 기준 (단위: 억원)
@@ -526,15 +546,51 @@ def style_status_rows(df, status_col):
 # ==============================================================================
 # 1. DART 고유번호 매핑 및 종목 검색
 # ==============================================================================
+def update_recent_stocks(recent_list, code, name, max_items=10):
+    """최근 검색종목 리스트를 최신순·중복제거·최대 10개로 갱신"""
+    clean_code = str(code or "").strip().upper()
+    clean_name = str(name or clean_code).strip()
+    if not clean_name:
+        return list(recent_list or [])[:max_items]
+    updated = [{"code": clean_code, "name": clean_name}]
+    for item in (recent_list or []):
+        if isinstance(item, dict):
+            ic = str(item.get("code", "")).strip().upper()
+            inm = str(item.get("name", "")).strip()
+        else:
+            ic = ""
+            inm = str(item).strip()
+        if not inm:
+            continue
+        if (clean_code and ic == clean_code) or (inm.upper() == clean_name.upper()):
+            continue
+        updated.append({"code": ic, "name": inm})
+        if len(updated) >= max_items:
+            break
+    return updated
+
+
 @st.cache_data(ttl=86400, show_spinner=False)
 def load_dart_corp_maps(api_key):
-    if not api_key or len(api_key.strip()) < 20:
-        return {}, {}, {}
+    """Open DART corpCode.xml 다운로드 -> (code->corp, name->code, code->name, err_msg)"""
+    key_s = str(api_key or "").strip()
+    if not key_s or len(key_s) < 20:
+        return {}, {}, {}, "Open DART 인증키(40자리)가 비어 있거나 형식이 올바르지 않습니다."
     url = "https://opendart.fss.or.kr/api/corpCode.xml"
     try:
-        r = requests.get(url, params={"crtfc_key": api_key.strip()}, timeout=25)
-        if r.status_code != 200 or not r.content.startswith(b"PK"):
-            return {}, {}, {}
+        r = requests.get(url, params={"crtfc_key": key_s}, timeout=25)
+        if r.status_code != 200:
+            return {}, {}, {}, f"Open DART 서버 응답 오류 (HTTP {r.status_code})"
+        if not r.content.startswith(b"PK"):
+            try:
+                err_root = ET.fromstring(r.content)
+                st_cd = (err_root.findtext("status") or "").strip()
+                st_msg = (err_root.findtext("message") or "").strip()
+                if st_cd or st_msg:
+                    return {}, {}, {}, f"Open DART 인증/호출 오류 [{st_cd}]: {st_msg}"
+            except Exception:
+                pass
+            return {}, {}, {}, "Open DART 고유번호 파일(corpCode.xml) 수신에 실패했습니다."
         with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
             xml_bytes = zf.read(zf.namelist()[0])
         root = ET.fromstring(xml_bytes)
@@ -547,9 +603,11 @@ def load_dart_corp_maps(api_key):
                 code_to_corp[sc] = cc.zfill(8)
                 code_to_name[sc] = nm
                 name_to_code[nm.upper()] = sc
-        return code_to_corp, name_to_code, code_to_name
-    except Exception:
-        return {}, {}, {}
+        if not code_to_corp:
+            return {}, {}, {}, "Open DART 상장사 목록이 비어 있습니다."
+        return code_to_corp, name_to_code, code_to_name, ""
+    except Exception as e:
+        return {}, {}, {}, f"Open DART 연결 실패 ({type(e).__name__}: {str(e)[:120]})"
 
 
 def search_stock_candidates(query, dart_name_to_code, dart_code_to_name):
@@ -913,27 +971,108 @@ def fetch_naver_all(code):
 # ==============================================================================
 # 3. Open DART 실시간 파싱 (5년 정밀재무 + 2개년 감사의견 연속성 + 분할/관리/환기/상폐 + CB + 벌점/소송)
 # ==============================================================================
-def dart_get_json(session, url, params):
+DART_FATAL_STATUS_CODES = {
+    "010": "등록되지 않은 Open DART 인증키입니다.",
+    "011": "사용할 수 없는 Open DART 인증키입니다.",
+    "012": "접근할 수 없는 IP입니다.",
+    "020": "Open DART 일일/분당 요청 한도를 초과했습니다.",
+    "021": "조회 가능한 회사 개수를 초과했습니다.",
+    "100": "요청 파라미터가 부적절합니다.",
+    "800": "Open DART 시스템 점검 중입니다.",
+    "900": "Open DART 정의되지 않은 오류가 발생했습니다.",
+    "901": "사용자 계정의 개인정보 보유기간이 만료되었습니다.",
+}
+
+
+def dart_get_json(session, url, params, status_tracker=None):
     for attempt in range(2):
         try:
             r = session.get(url, params=params, timeout=10)
             if r.status_code != 200:
+                if status_tracker is not None:
+                    status_tracker["http_errors"].append(f"HTTP {r.status_code}")
                 return None
             data = r.json()
-            if str(data.get("status", "")) == "020" and attempt == 0:
+            st_cd = str(data.get("status", "")).strip()
+            if st_cd == "020" and attempt == 0:
                 time.sleep(2.0)
                 continue
+            if status_tracker is not None:
+                if st_cd in ("000", "013"):
+                    status_tracker["ok_calls"] += 1
+                elif st_cd in DART_FATAL_STATUS_CODES:
+                    msg = str(data.get("message") or DART_FATAL_STATUS_CODES[st_cd]).strip()
+                    status_tracker["fatal_errors"].append(f"[{st_cd}] {msg}")
             return data
-        except Exception:
+        except Exception as e:
+            if status_tracker is not None:
+                status_tracker["http_errors"].append(type(e).__name__)
             return None
     return None
 
 
+def parse_penalty_points_from_text(text):
+    """DART 불성실공시법인 지정 공시 원문 텍스트에서 부과벌점 숫자 추출"""
+    if not text:
+        return np.nan
+    clean = re.sub(r"<[^>]+>", " ", html.unescape(str(text)))
+    clean = re.sub(r"\s+", " ", clean)
+    patterns = [
+        r"(?:당해\s*)?부과\s*벌점[^0-9\-]{0,25}([0-9]+(?:\.[0-9]+)?)\s*점?",
+        r"공시\s*위반\s*제재금[^0-9]{0,20}벌점[^0-9]{0,15}([0-9]+(?:\.[0-9]+)?)\s*점?",
+        r"벌점\s*부과\s*내역[^0-9]{0,25}([0-9]+(?:\.[0-9]+)?)\s*점?",
+        r"벌점\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?)\s*점",
+    ]
+    for pat in patterns:
+        m = re.search(pat, clean)
+        if m:
+            try:
+                val = float(m.group(1))
+                if 0.0 <= val <= 50.0:
+                    return val
+            except ValueError:
+                continue
+    return np.nan
+
+
+def fetch_dart_doc_penalty_points(session, api_key, rcept_no):
+    """DART 공시 원문(document.xml ZIP)을 내려받아 부과벌점 숫자 추출"""
+    if not api_key or not rcept_no:
+        return np.nan
+    try:
+        r = session.get(
+            "https://opendart.fss.or.kr/api/document.xml",
+            params={"crtfc_key": api_key.strip(), "rcept_no": str(rcept_no).strip()},
+            timeout=10,
+        )
+        if r.status_code != 200 or not r.content.startswith(b"PK"):
+            return np.nan
+        with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+            for nm in zf.namelist():
+                raw_b = zf.read(nm)
+                txt = None
+                for enc in ("utf-8", "cp949", "euc-kr"):
+                    try:
+                        txt = raw_b.decode(enc)
+                        break
+                    except Exception:
+                        continue
+                if not txt:
+                    txt = raw_b.decode("utf-8", errors="ignore")
+                pts = parse_penalty_points_from_text(txt)
+                if pd.notna(pts):
+                    return pts
+    except Exception:
+        pass
+    return np.nan
+
+
 @st.cache_data(ttl=600, show_spinner=False)
-def fetch_dart_all(code, corp_code, api_key):
+def fetch_dart_all(code, corp_code, api_key, corp_err_msg=""):
     session = requests.Session()
     out = {
         "dart_ok": False,
+        "dart_error_reason": "",
         "fin_5y_df": pd.DataFrame(),
         "감사의견_이력": [],            # [(연도, 의견, 비적정여부), ...]
         "감사의견": "확인불가",
@@ -961,16 +1100,28 @@ def fetch_dart_all(code, corp_code, api_key):
         "cb_df": pd.DataFrame(),
         "cb_total_eok": 0.0,
         "벌점공시목록_2년": [],
+        "벌점지정건수_2년": 0,
         "추정벌점합계": 0.0,
+        "추정벌점합계_1년": 0.0,
         "소송횡령배임목록_2년": [],
         "횡령배임최근발생일": "",
         "위험공시전체": [],
     }
 
-    if not api_key or not corp_code:
+    if not api_key or len(str(api_key).strip()) < 20:
+        out["dart_error_reason"] = "Open DART 인증키(40자리)가 입력되지 않았거나 유효하지 않습니다."
+        return out
+    if corp_err_msg:
+        out["dart_error_reason"] = corp_err_msg
+        return out
+    if not corp_code:
+        out["dart_error_reason"] = (
+            f"종목코드({code})에 해당하는 Open DART 고유번호를 찾을 수 없습니다. "
+            "(ETF·ETN·리츠·신규상장 미반영 종목이거나 비상장 전환 종목일 수 있습니다.)"
+        )
         return out
 
-    out["dart_ok"] = True
+    tracker = {"ok_calls": 0, "fatal_errors": [], "http_errors": []}
     today = datetime.datetime.now()
     end_de = today.strftime("%Y%m%d")
     bgn_1y = (today - datetime.timedelta(days=365)).strftime("%Y%m%d")
@@ -994,8 +1145,7 @@ def fetch_dart_all(code, corp_code, api_key):
                     "bsns_year": str(yr),
                     "reprt_code": "11011",
                     "fs_div": fs_div,
-                },
-            )
+                }, status_tracker=tracker)
             if data and str(data.get("status", "")) == "000" and data.get("list"):
                 found_yr = (fs_div, data["list"])
                 break
@@ -1084,8 +1234,7 @@ def fetch_dart_all(code, corp_code, api_key):
                     "bsns_year": str(hy_yr),
                     "reprt_code": "11012",
                     "fs_div": fs_div,
-                },
-            )
+                }, status_tracker=tracker)
             if hy_data and str(hy_data.get("status", "")) == "000" and hy_data.get("list"):
                 hy_eq, hy_cap = np.nan, np.nan
                 for it in hy_data["list"]:
@@ -1130,8 +1279,7 @@ def fetch_dart_all(code, corp_code, api_key):
                 "corp_code": corp_code,
                 "bsns_year": str(yr),
                 "reprt_code": "11011",
-            },
-        )
+            }, status_tracker=tracker)
         if op_data and str(op_data.get("status", "")) == "000" and op_data.get("list"):
             raw_op = str(op_data["list"][0].get("adt_opinion", "")).strip()
             if raw_op:
@@ -1167,8 +1315,7 @@ def fetch_dart_all(code, corp_code, api_key):
                 "end_de": end_de,
                 "page_no": page_no,
                 "page_count": 100,
-            },
-        )
+            }, status_tracker=tracker)
         if not ldata or str(ldata.get("status", "")) != "000":
             break
         total_page = int(ldata.get("total_page", 1))
@@ -1232,14 +1379,28 @@ def fetch_dart_all(code, corp_code, api_key):
 
         if any(k in clean_rnm for k in ("불성실공시법인", "공시위반", "벌점")):
             if "미지정" not in clean_rnm and "예고" not in clean_rnm:
-                pt_m = re.search(r"([0-9.]+)\s*점", rnm)
+                out["벌점지정건수_2년"] += 1
+                pt_m = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*점", rnm)
                 pts = float(pt_m.group(1)) if pt_m else np.nan
+                src_lbl = "공시제목" if pd.notna(pts) else ""
+                if pd.isna(pts) and rno and out["벌점지정건수_2년"] <= 5:
+                    pts = fetch_dart_doc_penalty_points(session, api_key, rno)
+                    if pd.notna(pts):
+                        src_lbl = "DART원문"
                 if pd.notna(pts):
-                    out["추정벌점합계"] += pts
-                out["벌점공시목록_2년"].append({"접수일": rdt, "보고서명": rnm, "추출벌점": pts, "링크": link})
+                    out["추정벌점합계"] = round(out["추정벌점합계"] + pts, 2)
+                    if rdt_raw >= bgn_1y:
+                        out["추정벌점합계_1년"] = round(out["추정벌점합계_1년"] + pts, 2)
+                else:
+                    src_lbl = "원문확인필요"
+                out["벌점공시목록_2년"].append({
+                    "접수일": rdt, "보고서명": rnm, "추출벌점": pts, "추출출처": src_lbl, "링크": link
+                })
                 out["위험공시전체"].append({"구분": "불성실공시/벌점", "접수일": rdt, "보고서명": rnm, "링크": link})
             else:
-                out["벌점공시목록_2년"].append({"접수일": rdt, "보고서명": rnm, "추출벌점": np.nan, "링크": link})
+                out["벌점공시목록_2년"].append({
+                    "접수일": rdt, "보고서명": rnm, "추출벌점": np.nan, "추출출처": "예고·미지정", "링크": link
+                })
 
         if any(k in clean_rnm for k in ("소송등의제기", "소송등의판결", "횡령", "배임", "회생절차", "파산신청")):
             out["소송횡령배임목록_2년"].append({"접수일": rdt, "보고서명": rnm, "링크": link})
@@ -1298,8 +1459,7 @@ def fetch_dart_all(code, corp_code, api_key):
             "corp_code": corp_code,
             "bgn_de": bgn_3y,
             "end_de": end_de,
-        },
-    )
+        }, status_tracker=tracker)
     if cb_data and str(cb_data.get("status", "")) == "000":
         raw_list = cb_data.get("list", [])
         dedup = {}
@@ -1347,8 +1507,7 @@ def fetch_dart_all(code, corp_code, api_key):
                     "corp_code": corp_code,
                     "bsns_year": str(yr),
                     "reprt_code": rpt_cd,
-                },
-            )
+                }, status_tracker=tracker)
             if st_data and str(st_data.get("status", "")) == "000" and st_data.get("list"):
                 target_se = "우선주" if is_pref_code else "보통주"
                 for row_s in st_data["list"]:
@@ -1363,6 +1522,18 @@ def fetch_dart_all(code, corp_code, api_key):
                     break
         if found_sh:
             break
+
+    # Open DART 최종 정상 조회 여부 판정
+    if tracker["fatal_errors"]:
+        out["dart_ok"] = False
+        out["dart_error_reason"] = "Open DART API 오류가 발생했습니다: " + tracker["fatal_errors"][0]
+    elif tracker["ok_calls"] == 0:
+        out["dart_ok"] = False
+        err_hint = ", ".join(sorted(set(tracker["http_errors"]))) if tracker["http_errors"] else "응답 없음"
+        out["dart_error_reason"] = f"Open DART 서버로부터 데이터를 수신하지 못했습니다 ({err_hint})."
+    else:
+        out["dart_ok"] = True
+        out["dart_error_reason"] = ""
 
     return out
 
@@ -1892,7 +2063,10 @@ def evaluate_krx_classification(naver, dart, news_data, params):
     hy_full_imp = bool(dart.get("반기_완전자본잠식", False))
     hy_label = dart.get("반기_기준시점", "")
 
-    eff_penalty = max(float(dart.get("추정벌점합계") or 0.0), float(params.get("manual_penalty", 0.0)))
+    dart_ok = bool(dart.get("dart_ok", False))
+    eff_penalty_2y = float(dart.get("추정벌점합계") or 0.0)
+    eff_penalty_1y = float(dart.get("추정벌점합계_1년") or 0.0)
+    eff_penalty = eff_penalty_2y
 
     # 3년간 법인세비용차감전계속사업손실 (코스닥: 자기자본 50% 초과 & 10억원 이상 손실 2회 이상 + 최근연도 손실)
     ebt_50_cnt_3y = 0
@@ -2053,20 +2227,25 @@ def evaluate_krx_classification(naver, dart, news_data, params):
         f"감사의견: {dart.get('감사의견','확인불가')} / 보고서지연 공시 {len(dart.get('정기보고서미제출_공시') or [])}건",
     )
 
-    # 9. 불성실공시법인 지정 (벌점 누적)
-    if eff_penalty >= 10.0:
-        st_pen = "🔴 편입·실질위험"
-    elif eff_penalty >= 7.0:
-        st_pen = "🟠 경계(7점↑)"
-    elif len(dart.get("벌점공시목록_2년") or []) > 0:
-        st_pen = "🟠 이력주의"
+    # 9. 불성실공시법인 지정 (Open DART 최근 2년 누적벌점 자동 평가)
+    if not dart_ok:
+        st_pen = "⚪ 확인불가"
+        pen_det = "Open DART 미조회 (벌점 확인불가)"
     else:
-        st_pen = "✅ 정상"
+        if eff_penalty_1y >= 10.0 or eff_penalty >= 10.0:
+            st_pen = "🔴 편입·실질위험"
+        elif eff_penalty >= 7.0:
+            st_pen = "🟠 경계(7점↑)"
+        elif len(dart.get("벌점공시목록_2년") or []) > 0:
+            st_pen = "🟠 이력주의"
+        else:
+            st_pen = "✅ 정상"
+        pen_det = f"Open DART 2년 누적 {eff_penalty:.1f}점 / 1년 {eff_penalty_1y:.1f}점 (관련공시 {len(dart.get('벌점공시목록_2년') or [])}건)"
     add_mgmt(
         "공시·감사", "불성실공시법인 벌점 누적",
-        "최근 1년 누적 벌점 10점↑(2026 강화) / 기존 15점↑",
+        "최근 1년 누적 벌점 10점↑(2026 강화) / 2년 누적 7점↑ 경계",
         st_pen,
-        f"적용벌점 {eff_penalty:.1f}점 (최근 2년 관련공시 {len(dart.get('벌점공시목록_2년') or [])}건)",
+        pen_det,
     )
 
     # 10. 회생·파산신청 / 지배구조·주식분산 미달 / 현행 관리종목 지정여부
@@ -2177,18 +2356,25 @@ def evaluate_krx_classification(naver, dart, news_data, params):
         f"연간잠식 {fmt_num(latest_imp,'%',1)} / 반기잠식 {fmt_num(hy_imp,'%',1)} / 3년내 법차손 {ebt_50_cnt_3y}회",
     )
 
-    # ⑥ 불성실공시 누적벌점 기준 초과 (2026 강화: 1년 10점 이상)
-    if eff_penalty >= 10.0:
-        st_s6 = "🔴 실질심사 사유"
-    elif eff_penalty >= 7.0:
-        st_s6 = "🟠 임계치 근접(7점↑)"
+    # ⑥ 불성실공시 누적벌점 기준 초과 (Open DART 조회 기준)
+    if not dart_ok:
+        st_s6 = "⚪ 확인불가"
+        s6_det = "Open DART 미조회 (벌점 확인불가)"
     else:
-        st_s6 = "✅ 정상"
+        if eff_penalty_1y >= 10.0 or eff_penalty >= 10.0:
+            st_s6 = "🔴 실질심사 사유"
+        elif eff_penalty >= 7.0:
+            st_s6 = "🟠 임계치 근접(7점↑)"
+        elif len(dart.get("벌점공시목록_2년") or []) > 0:
+            st_s6 = "🟠 지정이력 주의"
+        else:
+            st_s6 = "✅ 정상"
+        s6_det = f"Open DART 2년 누적 {eff_penalty:.1f}점 / 1년 {eff_penalty_1y:.1f}점 (불성실공시 {len(dart.get('벌점공시목록_2년') or [])}건)"
     add_subst(
         "공시신뢰성", "⑥ 불성실공시 누적벌점 초과 (2026 강화)",
-        "최근 1년 누적 공시벌점 10점 이상 (기존 15점에서 강화)",
+        "최근 1년 누적 공시벌점 10점 이상 (Open DART 자동 조회)",
         st_s6,
-        f"적용벌점 {eff_penalty:.1f}점 (최근 2년 불성실공시 {len(dart.get('벌점공시목록_2년') or [])}건)",
+        s6_det,
     )
 
     # ⑦ 관리종목 지정 후 경영권 변동(코스닥) / 분할재상장 존속법인 요건 미달(2025.07 코스피 확대)
@@ -2459,21 +2645,24 @@ def evaluate_integrated_rms(naver, dart, params, news_data=None, krx_cls=None):
     c7 = dart["최대주주변경횟수_1년"] >= 2
     abs_checks.append(("⑦ 최근 1년 최대주주 2회↑ 변경", c7, f"{dart['최대주주변경횟수_1년']}회 변경"))
 
-    eff_penalty = max(float(dart["추정벌점합계"] or 0.0), float(params["manual_penalty"]))
-    c8 = eff_penalty >= 7.0
-    abs_checks.append(("⑧ 불성실공시 벌점 7점 이상", c8, f"{eff_penalty:.1f}점 (최근2년 공시 {len(dart['벌점공시목록_2년'])}건)"))
+    dart_ok = bool(dart.get("dart_ok", False))
+    eff_penalty = float(dart.get("추정벌점합계") or 0.0)
+    c8 = dart_ok and (eff_penalty >= 7.0)
+    c8_det = (
+        f"Open DART 최근2년 누적 {eff_penalty:.1f}점 (관련공시 {len(dart['벌점공시목록_2년'])}건)"
+        if dart_ok else "Open DART 미조회 (확인불가)"
+    )
+    abs_checks.append(("⑧ 불성실공시 벌점 7점 이상 (Open DART 2년 누적)", c8, c8_det))
 
     absolute_fails = [x for x in abs_checks if x[1]]
 
     # --------------------------------------------------------------------------
-    # C. [100% 상품 전용 기준] 시가총액 1,000억원 이상 + 5개사 중 4개사↑ 신용가능
+    # C. [100% 상품 전용 기준] 전일 시가총액 1,000억원 이상
     # --------------------------------------------------------------------------
     p100_fails = []
     if params["product_type"] == "100% 집중투자 상품":
         if pd.notna(mcap) and mcap < 1000.0:
             p100_fails.append(f"100% 상품 전일 시가총액 1,000억원 미만 (전일기준 {mcap:,.1f}억원)")
-        if params["credit_brokers"] < 4:
-            p100_fails.append(f"신용가능 증권사 4개사 미만 ({params['credit_brokers']}개사 / 100% 신규매매 기준 4개사↑)")
 
     # --------------------------------------------------------------------------
     # D. [2단계] 허용요건 점검 (사후보고 X — 담보인정/추가매수 & 현금인출)
@@ -2517,7 +2706,7 @@ def evaluate_integrated_rms(naver, dart, params, news_data=None, krx_cls=None):
     withdraw_stock_ok = (params["post_blocked_pct"] <= 50.0) and (len(absolute_fails) == 0)
 
     # --------------------------------------------------------------------------
-    # E. [3단계] 담당자판단 요건 (8개 항목 중 3개 이상 동시 해당 시 불가 / 6억 한도)
+    # E. [3단계] 담당자판단 요건 (7개 항목 중 3개 이상 동시 해당 시 불가 / 6억 한도)
     # --------------------------------------------------------------------------
     two_yr_profit = len(op_s) >= 2 and (op_s.iloc[-1] > 0) and (op_s.iloc[-2] > 0)
     mcap_over_1t = pd.notna(mcap) and (mcap >= 10000.0)
@@ -2530,13 +2719,14 @@ def evaluate_integrated_rms(naver, dart, params, news_data=None, krx_cls=None):
         ("⑤ 한계좌 예외처리 불가 증권사 상품 요청", params["single_acct_not_allowed"]),
         ("⑥ 사회적 이슈 테마 관련종목", params["is_theme"]),
         ("⑦ 최근 6개월 이내 대출원리금 연체 발생", params["has_overdue"]),
-        ("⑧ 4개 이상 증권사 신용불가 (100% 상품 관련)", (params["product_type"] == "100% 집중투자 상품") and (params["credit_brokers"] <= 1)),
     ]
     mgr_fails = [m[0] for m in mgr_checks if m[1]]
 
-    # 추가 선제적 리스크 (2027~2029 상폐요건 사전경보, CB 오버행, 부채비율, 소송, 병행심사)
+    # 추가 선제적 리스크 (Open DART 미조회, 2027~2029 상폐요건 사전경보, CB 오버행, 부채비율, 소송, 병행심사)
     cb_ratio = (dart["cb_total_eok"] / mcap * 100.0) if (pd.notna(mcap) and mcap > 0) else 0.0
     extra_warnings = []
+    if not dart_ok:
+        extra_warnings.append(f"⚠️ Open DART 미조회 상태 ({dart.get('dart_error_reason') or '공시·정밀재무 미반영'}) — 공시 리스크 수동 확인 필수")
     if delist_2027_fail:
         extra_warnings.append("🚨 2027년 1월 상장폐지 강화요건(시총/매출) 즉시 저촉 예정 — 선제적 매수불가 검토 필수")
     elif delist_future_fail_years:
@@ -2583,17 +2773,8 @@ def evaluate_integrated_rms(naver, dart, params, news_data=None, krx_cls=None):
         if cc.get("임상시험·바이오·인허가", 0) > 0:
             extra_warnings.append(f"🧬 임상시험·FDA·식약처 인허가 이슈 기사 {cc['임상시험·바이오·인허가']}건 (주가 급변동 주의)")
 
-    # 개인별 담보대출 한도
-    cb_cnt = params["credit_brokers"]
-    if cb_cnt == 0:
-        personal_limit = "대출 불가 (신용가능 증권사 0개)"
-    elif cb_cnt <= 2:
-        personal_limit = "최대 3억원 (신용가능 증권사 1~2개)"
-    else:
-        personal_limit = "최대 6억원 (신용가능 증권사 3개 이상)"
-
     # 최종 RMS 판정
-    if absolute_fails or p100_fails or len(mgr_fails) >= 3 or cb_cnt == 0:
+    if absolute_fails or p100_fails or len(mgr_fails) >= 3:
         verdict = "불가 처리 (절대불가 · 100%기준 미달 · 담당자요건 3건↑)"
         level = "reject"
     elif mgr_fails or delist_2027_fail or extra_warnings:
@@ -2605,12 +2786,13 @@ def evaluate_integrated_rms(naver, dart, params, news_data=None, krx_cls=None):
 
     # 보고용 RMS 검토의견서 텍스트
     today_str = datetime.datetime.now().strftime("%Y-%m-%d")
+    pen_str = f"DART 2년 누적 {eff_penalty:.1f}점" if dart_ok else "Open DART 미조회"
     lines = [
         f"[스탁론 RMS 종목 리스크 통합 검토의견서] ({today_str})",
         f"1. 대상종목: {name} ({code} / {market} / 업종: {naver['업종']})",
-        f"2. 심사조건: {params['product_type']} | 요청대출금 {params['loan_amount_eok']:.1f}억원 | 신용가능 증권사 {cb_cnt}개사 | 개인별 한도: {personal_limit}",
+        f"2. 심사조건: {params['product_type']} | 요청대출금 {params['loan_amount_eok']:.1f}억원",
         f"3. 시세요약: 전일종가 {fmt_num(naver['전일종가'],'원')} | 전일 시가총액 {fmt_num(mcap,'억원',1)} ({naver['전일시가총액_산출기준']}) | 5일평균거래량 {fmt_num(vol5,'주')} | 5일평균거래대금 {fmt_num(naver['5일평균거래대금_억원'],'억원',1)}",
-        f"4. 공시현황: 감사의견 [{dart['감사의견']}] | 관리종목 [{dart['관리종목여부']}] | 환기종목 [{dart['투자환기여부']}] | CB {dart['cb_total_eok']:,.1f}억({cb_ratio:.1f}%) | 벌점 {eff_penalty:.1f}점",
+        f"4. 공시현황: 감사의견 [{dart['감사의견']}] | 관리종목 [{dart['관리종목여부']}] | 환기종목 [{dart['투자환기여부']}] | CB {dart['cb_total_eok']:,.1f}억({cb_ratio:.1f}%) | 벌점 {pen_str}",
         f"5. 거래소(KRX) 분류기준: " + (krx_cls["krx_grade"] if krx_cls else "-") + " | 상폐(2026~2029): " + ("전 단계 통과" if not delist_future_fail_years else f"{', '.join(delist_future_fail_years)}년 미달 경고"),
         f"6. 중요이슈 최근 기사: {news_summary_line}",
         f"7. 최종 RMS 판정: ▶ {verdict}",
@@ -2620,7 +2802,7 @@ def evaluate_integrated_rms(naver, dart, params, news_data=None, krx_cls=None):
     if p100_fails:
         lines.append("   [100% 상품 미달사유] " + "; ".join(p100_fails))
     if mgr_fails:
-        lines.append(f"   [3단계 담당자판단 저촉 ({len(mgr_fails)}/8건)] " + ", ".join(mgr_fails))
+        lines.append(f"   [3단계 담당자판단 저촉 ({len(mgr_fails)}/{len(mgr_checks)}건)] " + ", ".join(mgr_fails))
     if extra_warnings:
         lines.append("   [제도개선·추가 유의사항] " + "; ".join(extra_warnings))
     if pd.notna(mcap) and mcap <= 2000.0:
@@ -2646,339 +2828,44 @@ def evaluate_integrated_rms(naver, dart, params, news_data=None, krx_cls=None):
         "mgr_checks": mgr_checks,
         "mgr_fails": mgr_fails,
         "extra_warnings": extra_warnings,
-        "personal_limit": personal_limit,
         "cb_ratio": cb_ratio,
         "summary_text": "\n".join(lines),
     }
 
 
 # ==============================================================================
-# 5. 단일 종목 분석 보고서 엑셀 내보내기
+# 5. Open DART 미조회 알림 팝업 다이얼로그
 # ==============================================================================
-def build_single_stock_excel(naver, dart, rms, fin_annual_view, fin_quarter_view, news_data=None, krx_cls=None):
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        summary_df = pd.DataFrame([
-            ("종목코드", naver["종목코드"]),
-            ("종목명", naver["종목명"]),
-            ("시장구분", rms["market"]),
-            ("업종", naver["업종"]),
-            ("전일 시가총액(억원)", naver["전일시가총액_억원"]),
-            ("전일 시가총액 산출기준", naver["전일시가총액_산출기준"]),
-            ("상장주식수(주)", naver["상장주식수"]),
-            ("전일종가(원)", naver["전일종가"]),
-            ("5일평균거래량(주)", naver["5일평균거래량"]),
-            ("5일평균거래대금(억원)", naver["5일평균거래대금_억원"]),
-            ("PER(배)", naver["PER"]),
-            ("FWD PER 12M(배)", naver["FWD_PER_12M"]),
-            ("최근 감사의견", dart["감사의견"]),
-            ("2연속 감사의견 미달", "예(즉시상폐위험)" if dart["감사의견_2연속미달"] else "아니오"),
-            ("관리종목 여부", dart["관리종목여부"]),
-            ("투자환기 여부", dart["투자환기여부"]),
-            ("상장폐지 위험", dart["상장폐지위험"]),
-            ("최근3년 CB발행총액(억원)", dart["cb_total_eok"]),
-            ("시총대비 CB비중(%)", round(rms["cb_ratio"], 2)),
-            ("중요이슈 최근기사(건)", news_data["total_issue_cnt"] if news_data else 0),
-            ("고위험 기사(횡령·압색·상폐)", news_data["high_risk_cnt"] if news_data else 0),
-            ("거래소(KRX) 분류판정", krx_cls["krx_grade"] if krx_cls else "-"),
-            ("KRX 관리종목 편입 저촉(건)", krx_cls["mgmt_red_cnt"] if krx_cls else 0),
-            ("KRX 상폐 실질심사 저촉(건)", krx_cls["subst_red_cnt"] if krx_cls else 0),
-            ("최종 RMS 판정", rms["verdict"]),
-            ("1단계 절대불가 사유", "; ".join([f"{x[0]}({x[2]})" for x in rms["absolute_fails"]]) if rms["absolute_fails"] else "해당없음"),
-            ("개인별 담보대출 한도", rms["personal_limit"]),
-        ], columns=["항목", "내용"])
-        summary_df.to_excel(writer, sheet_name="종목요약_RMS", index=False)
-
-        if krx_cls:
-            krx_cls["mgmt_df"].to_excel(writer, sheet_name="KRX_관리종목_편입기준", index=False)
-            krx_cls["subst_df"].to_excel(writer, sheet_name="KRX_상폐실질심사기준", index=False)
-        pd.DataFrame(rms["delist_matrix"]).to_excel(writer, sheet_name="상폐요건_2026_2029", index=False)
-
-        if not fin_annual_view.empty:
-            fin_annual_view.to_excel(writer, sheet_name="연간_5년재무제표")
-        if not fin_quarter_view.empty:
-            fin_quarter_view.to_excel(writer, sheet_name="분기_재무제표")
-        if not dart["cb_df"].empty:
-            dart["cb_df"].to_excel(writer, sheet_name="전환사채_CB현황", index=False)
-        if dart["위험공시전체"]:
-            pd.DataFrame(dart["위험공시전체"]).to_excel(writer, sheet_name="주요위험공시", index=False)
-        if news_data and not news_data["issue_df"].empty:
-            news_data["issue_df"].to_excel(writer, sheet_name="중요이슈_최근기사", index=False)
-
-    return output.getvalue()
-
-
-
-# ==============================================================================
-# 5.5 구글 스프레드시트(Google Sheets) 원클릭 동기화 및 팀 공유 모듈
-#     - 본인 빈 시트 URL(https://sheets.new) 입력 시 Google Sheets API 단독 스코프 실행
-#       (Google Drive API 미활성화 403 오류 원천 방지)
-#     - ① '00_심사이력_누적로그' 탭 1행 자동 누적 + ② 현재 종목 상세 심사표 8개 탭 자동 갱신
-# ==============================================================================
-def _to_gsheet_cell(val):
-    if val is None:
-        return ""
-    if isinstance(val, (bool, np.bool_)):
-        return "Y" if val else "N"
-    if isinstance(val, (float, np.floating)):
-        if np.isnan(val) or np.isinf(val):
-            return ""
-        return round(float(val), 4)
-    if isinstance(val, (int, np.integer)):
-        return int(val)
-    try:
-        if pd.isna(val):
-            return ""
-    except Exception:
-        pass
-    return str(val)
-
-
-def _df_to_gsheet_matrix(df, include_index=False, index_label="구분"):
-    if df is None or df.empty:
-        return [["데이터 없음"]]
-    if include_index:
-        df_tmp = df.copy()
-        df_tmp.insert(0, index_label, df_tmp.index.astype(str))
-    else:
-        df_tmp = df.copy()
-    headers = [str(c) for c in df_tmp.columns]
-    matrix = [headers]
-    for row_vals in df_tmp.itertuples(index=False, name=None):
-        matrix.append([_to_gsheet_cell(v) for v in row_vals])
-    return matrix
-
-
-def sync_single_stock_to_google_sheets(
-    naver, dart, rms, krx_cls, fin_annual_view, fin_quarter_view, news_data,
-    service_account_info, sheet_url_or_id,
-    append_history_log=True, sync_detail_tabs=True, share_emails=None
-):
-    """
-    현재 심사 중인 종목의 분석 결과를 구글 스프레드시트에 동기화합니다.
-    - sheet_url_or_id가 입력된 경우: Google Sheets API 단독 스코프 사용 (Drive API 불필요)
-    - 반환값: (sheet_url, synced_tab_names, warnings_list)
-    """
-    if not HAS_GSPREAD:
-        raise RuntimeError(
-            "gspread 패키지가 설치되어 있지 않습니다. 명령 프롬프트에서 "
-            "`python -m pip install gspread google-auth` 실행 후 다시 시도해 주세요."
-        )
-
-    raw_id = str(sheet_url_or_id or "").strip()
-    clean_emails = [e.strip() for e in (share_emails or []) if e and "@" in e.strip()]
-    warnings_list = []
-
-    need_drive_scope = (not raw_id) or (len(clean_emails) > 0)
-    scopes = ["https://www.googleapis.com/auth/spreadsheets"]
-    if need_drive_scope:
-        scopes.append("https://www.googleapis.com/auth/drive")
-
-    creds = Credentials.from_service_account_info(service_account_info, scopes=scopes)
-    gc = gspread.authorize(creds)
-
-    if raw_id:
-        if raw_id.startswith("http"):
-            m_key = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", raw_id)
-            sh = gc.open_by_key(m_key.group(1)) if m_key else gc.open_by_url(raw_id)
-        else:
-            sh = gc.open_by_key(raw_id)
-    else:
-        title = f"스탁론_RMS_종목심사_{naver.get('종목명', '')}_{datetime.datetime.now().strftime('%Y%m%d_%H%M')}"
-        try:
-            sh = gc.create(title)
-        except Exception as e:
-            cause_txt = str(e.__cause__ or e.__context__ or "")
-            err_txt = str(e) or cause_txt or repr(e)
-            sa_email = service_account_info.get("client_email", "")
-            raise RuntimeError(
-                "DRIVE_API_OR_QUOTA_ERROR::"
-                f"새 시트 자동 생성에는 Google Drive API 활성화 및 서비스계정 저장공간이 필요합니다.\n\n"
-                f"👉 가장 빠르고 확실한 방법 (Drive API 불필요 · 내 구글 드라이브에 바로 저장):\n"
-                f"1) 브라우저에서 https://sheets.new 를 열어 빈 시트를 만듭니다.\n"
-                f"2) 우측 상단 [공유]에서 아래 서비스계정 이메일을 '편집자'로 추가합니다.\n"
-                f"   서비스계정: {sa_email}\n"
-                f"3) 만든 빈 시트의 URL을 '내 구글 스프레드시트 URL' 칸에 붙여넣고 다시 클릭하세요.\n"
-                f"(원본 오류: {err_txt[:220]})"
-            )
-
-    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    existing_titles = {ws.title: ws for ws in sh.worksheets()}
-    synced_tabs = []
-
-    abs_fail_str = (
-        "; ".join([f"{x[0]}({x[2]})" for x in rms["absolute_fails"]])
-        if rms["absolute_fails"] else "해당없음"
+def _render_dart_alert_popup_body(stock_name, stock_code, reason):
+    st.error(f"**[{stock_name} ({stock_code})]** 의 Open DART 공시·재무 데이터를 조회하지 못했습니다.")
+    st.markdown(f"**미조회 사유:** {reason}")
+    st.info(
+        "**영향 항목 (미반영 또는 확인불가 표시):**\n"
+        "- 최근 5개년 사업보고서 정밀 재무제표 (법인세차감전손익·자본총계·자본잠식률)\n"
+        "- 반기 완전자본잠식 여부 및 최근 2개년 감사의견 연속성\n"
+        "- 전환사채(CB) 발행규모 · 최근 2년 누적벌점 · 관리/환기/상폐/소송 공시\n\n"
+        "👉 왼쪽 사이드바의 **Open DART 인증키(40자리)**를 확인하거나 아래 버튼으로 캐시를 초기화한 뒤 다시 조회해 주세요."
     )
-    mgr_fail_str = ", ".join(rms["mgr_fails"]) if rms["mgr_fails"] else "해당없음"
+    pc1, pc2 = st.columns(2)
+    if pc1.button("🔄 캐시 초기화 후 재조회", type="primary", use_container_width=True, key="dart_popup_retry_btn"):
+        st.cache_data.clear()
+        st.session_state["last_dart_popup_sig"] = ""
+        st.rerun()
+    if pc2.button("확인 (닫기)", use_container_width=True, key="dart_popup_close_btn"):
+        st.rerun()
 
-    # 1) [옵션 A] 00_심사이력_누적로그 탭에 현재 종목 1행 자동 누적
-    if append_history_log:
-        log_tab_name = "00_심사이력_누적로그"
-        log_headers = [
-            "심사일시", "종목코드", "종목명", "시장구분", "업종",
-            "전일종가(원)", "전일시가총액(억원)", "5일평균거래량(주)", "5일평균거래대금(억원)",
-            "PER(배)", "FWD_PER_12M(배)", "최근감사의견", "반기자본잠식률(%)",
-            "관리종목여부", "투자환기여부", "CB발행총액(억원)", "시총대비CB비중(%)",
-            "중요이슈기사(건)", "고위험기사(건)", "KRX거래소분류", "KRX관리저촉(건)",
-            "KRX실질저촉(건)", "최종RMS판정", "1단계절대불가사유", "3단계담당자판단", "개인별대출한도"
-        ]
-        log_row = [
-            now_str,
-            str(naver.get("종목코드", "")),
-            str(naver.get("종목명", "")),
-            str(rms.get("market", "")),
-            str(naver.get("업종", "-")),
-            _to_gsheet_cell(naver.get("전일종가")),
-            _to_gsheet_cell(naver.get("전일시가총액_억원")),
-            _to_gsheet_cell(naver.get("5일평균거래량")),
-            _to_gsheet_cell(naver.get("5일평균거래대금_억원")),
-            _to_gsheet_cell(naver.get("PER")),
-            _to_gsheet_cell(naver.get("FWD_PER_12M")),
-            str(dart.get("감사의견", "확인불가")),
-            _to_gsheet_cell(dart.get("반기_자본잠식률")),
-            str(dart.get("관리종목여부", "정상")),
-            str(dart.get("투자환기여부", "정상")),
-            _to_gsheet_cell(dart.get("cb_total_eok", 0.0)),
-            _to_gsheet_cell(round(rms.get("cb_ratio", 0.0), 2)),
-            int((news_data or {}).get("total_issue_cnt", 0)),
-            int((news_data or {}).get("high_risk_cnt", 0)),
-            str(krx_cls.get("krx_grade", "-")),
-            int(krx_cls.get("mgmt_red_cnt", 0)),
-            int(krx_cls.get("subst_red_cnt", 0)),
-            str(rms.get("verdict", "")),
-            abs_fail_str,
-            mgr_fail_str,
-            str(rms.get("personal_limit", "")),
-        ]
 
-        if log_tab_name in existing_titles:
-            ws_log = existing_titles[log_tab_name]
-            try:
-                first_row = ws_log.row_values(1)
-            except Exception:
-                first_row = []
-            if not first_row:
-                ws_log.update(range_name="A1", values=[log_headers], value_input_option="RAW")
-            ws_log.append_row(log_row, value_input_option="RAW")
-        else:
-            ws_log = sh.add_worksheet(title=log_tab_name, rows=200, cols=len(log_headers))
-            ws_log.update(range_name="A1", values=[log_headers, log_row], value_input_option="RAW")
-            existing_titles[log_tab_name] = ws_log
-            try:
-                ws_log.freeze(rows=1)
-            except Exception:
-                pass
-        synced_tabs.append(log_tab_name)
-
-    # 2) [옵션 B] 현재 종목 상세 심사표 8개 탭 일괄 갱신
-    if sync_detail_tabs:
-        summary_rows = [
-            ["항목", "내용"],
-            ["갱신일시", now_str],
-            ["종목코드", str(naver.get("종목코드", ""))],
-            ["종목명", str(naver.get("종목명", ""))],
-            ["시장구분", str(rms.get("market", ""))],
-            ["업종", str(naver.get("업종", "-"))],
-            ["전일종가(원)", _to_gsheet_cell(naver.get("전일종가"))],
-            ["전일 시가총액(억원)", _to_gsheet_cell(naver.get("전일시가총액_억원"))],
-            ["전일 시가총액 산출기준", str(naver.get("전일시가총액_산출기준", "-"))],
-            ["상장주식수(주)", _to_gsheet_cell(naver.get("상장주식수"))],
-            ["5일평균거래량(주)", _to_gsheet_cell(naver.get("5일평균거래량"))],
-            ["5일평균거래대금(억원)", _to_gsheet_cell(naver.get("5일평균거래대금_억원"))],
-            ["PER(배)", _to_gsheet_cell(naver.get("PER"))],
-            ["FWD PER 12M(배)", _to_gsheet_cell(naver.get("FWD_PER_12M"))],
-            ["최근 감사의견", str(dart.get("감사의견", "확인불가"))],
-            ["반기 자본잠식률(%)", _to_gsheet_cell(dart.get("반기_자본잠식률"))],
-            ["관리종목 여부", str(dart.get("관리종목여부", "정상"))],
-            ["투자환기 여부", str(dart.get("투자환기여부", "정상"))],
-            ["상장폐지 위험", str(dart.get("상장폐지위험", "정상"))],
-            ["최근3년 CB발행총액(억원)", _to_gsheet_cell(dart.get("cb_total_eok", 0.0))],
-            ["시총대비 CB비중(%)", _to_gsheet_cell(round(rms.get("cb_ratio", 0.0), 2))],
-            ["중요이슈 최근기사(건)", int((news_data or {}).get("total_issue_cnt", 0))],
-            ["고위험 기사(횡령·압색·상폐)", int((news_data or {}).get("high_risk_cnt", 0))],
-            ["KRX 거래소 분류판정", str(krx_cls.get("krx_grade", "-"))],
-            ["최종 RMS 판정", str(rms.get("verdict", ""))],
-            ["1단계 절대불가 사유", abs_fail_str],
-            ["3단계 담당자판단 저촉", mgr_fail_str],
-            ["개인별 담보대출 한도", str(rms.get("personal_limit", ""))],
-            ["", ""],
-            ["[RMS 통합 검토의견서 전문]", ""],
-        ]
-        for ln in str(rms.get("summary_text", "")).splitlines():
-            summary_rows.append(["검토의견", ln])
-
-        abs_df = pd.DataFrame([
-            {"구분": "1단계 절대불가", "심사항목": k, "판정": "불가" if hit else "통과", "세부내용": det}
-            for k, hit, det in rms["abs_checks"]
-        ])
-        mgr_df = pd.DataFrame([
-            {"구분": "3단계 담당자판단", "심사항목": k, "판정": "해당" if hit else "정상", "세부내용": "3건↑ 동시해당 시 불가"}
-            for k, hit in rms["mgr_checks"]
-        ])
-        rms_checks_df = pd.concat([abs_df, mgr_df], ignore_index=True)
-
-        risk_disc_df = pd.DataFrame(dart.get("위험공시전체") or [])
-        issue_news_df = (news_data or {}).get("issue_df", pd.DataFrame())
-
-        tabs_payload = [
-            ("01_종목요약_RMS", summary_rows),
-            ("02_RMS_단계별심사표", _df_to_gsheet_matrix(rms_checks_df)),
-            ("03_KRX_관리종목기준", _df_to_gsheet_matrix(krx_cls.get("mgmt_df"))),
-            ("04_KRX_상폐실질심사", _df_to_gsheet_matrix(krx_cls.get("subst_df"))),
-            ("05_상폐요건_2026_2029", _df_to_gsheet_matrix(pd.DataFrame(rms.get("delist_matrix") or []))),
-            ("06_5년재무제표_연간", _df_to_gsheet_matrix(fin_annual_view, include_index=True, index_label="재무항목(억원/%)")),
-            ("07_재무제표_분기", _df_to_gsheet_matrix(fin_quarter_view, include_index=True, index_label="재무항목(억원/%)")),
-            ("08_전환사채_CB현황", _df_to_gsheet_matrix(dart.get("cb_df"))),
-            ("09_위험공시_목록", _df_to_gsheet_matrix(risk_disc_df)),
-            ("10_중요이슈_최근기사", _df_to_gsheet_matrix(issue_news_df)),
-        ]
-
-        for tab_name, values in tabs_payload:
-            nrows = max(len(values), 2)
-            ncols = max(len(values[0]), 2)
-            if tab_name in existing_titles:
-                ws = existing_titles[tab_name]
-                ws.clear()
-                ws.resize(rows=nrows, cols=ncols)
-            else:
-                ws = sh.add_worksheet(title=tab_name, rows=nrows, cols=ncols)
-                existing_titles[tab_name] = ws
-            ws.update(range_name="A1", values=values, value_input_option="RAW")
-            try:
-                ws.freeze(rows=1)
-            except Exception:
-                pass
-            synced_tabs.append(tab_name)
-
-    # 기본 빈 시트('시트1'/'Sheet1') 자동 정리
-    for default_nm in ("시트1", "Sheet1"):
-        if default_nm in existing_titles and len(sh.worksheets()) > 1:
-            try:
-                sh.del_worksheet(existing_titles[default_nm])
-            except Exception:
-                pass
-
-    # 선택적 팀원 이메일 자동 공유 (Drive API 미활성화여도 데이터 동기화는 성공 유지)
-    if clean_emails:
-        share_failed = []
-        for em in clean_emails:
-            try:
-                sh.share(em, perm_type="user", role="writer")
-            except Exception as se:
-                share_failed.append(f"{em} ({type(se).__name__})")
-        if share_failed:
-            warnings_list.append(
-                "데이터 동기화는 완료되었으나 자동 이메일 공유에 실패했습니다(Google Drive API 미활성화 등): "
-                + ", ".join(share_failed)
-                + " → 생성된 시트를 열어 우측 상단 [공유] 버튼에서 직접 공유해 주세요."
-            )
-    elif not raw_id:
-        warnings_list.append(
-            "새 시트가 서비스계정 소유로 생성되었습니다. 내 구글 드라이브에 바로 보관하려면 https://sheets.new 에서 만든 빈 시트 URL을 입력해 동기화하세요."
-        )
-
-    return sh.url, synced_tabs, warnings_list
+if hasattr(st, "dialog"):
+    @st.dialog("⚠️ Open DART 미조회 알림")
+    def show_dart_alert_popup(stock_name, stock_code, reason):
+        _render_dart_alert_popup_body(stock_name, stock_code, reason)
+elif hasattr(st, "experimental_dialog"):
+    @st.experimental_dialog("⚠️ Open DART 미조회 알림")
+    def show_dart_alert_popup(stock_name, stock_code, reason):
+        _render_dart_alert_popup_body(stock_name, stock_code, reason)
+else:
+    def show_dart_alert_popup(stock_name, stock_code, reason):
+        st.warning(f"⚠️ Open DART 미조회 알림 [{stock_name} ({stock_code})]: {reason}")
 
 
 # ==============================================================================
@@ -3018,6 +2905,12 @@ if "active_query" not in st.session_state:
     except Exception:
         qp_val = ""
     st.session_state["active_query"] = qp_val if qp_val else "삼성전자"
+if "active_code_hint" not in st.session_state:
+    st.session_state["active_code_hint"] = ""
+if "recent_stocks" not in st.session_state:
+    st.session_state["recent_stocks"] = []
+if "last_dart_popup_sig" not in st.session_state:
+    st.session_state["last_dart_popup_sig"] = ""
 
 # [모바일·외부 접속 최적화] 사이드바를 열지 않고도 메인 화면 최상단에서 바로 종목 검색 가능
 with st.form("top_mobile_search_form", clear_on_submit=False):
@@ -3031,34 +2924,31 @@ with st.form("top_mobile_search_form", clear_on_submit=False):
     top_search_clicked = ms_c2.form_submit_button("🔍 종목 조회", type="primary", use_container_width=True)
     if top_search_clicked and top_q_val.strip():
         st.session_state["active_query"] = top_q_val.strip()
+        st.session_state["active_code_hint"] = ""
         try:
             st.query_params["q"] = top_q_val.strip()
         except Exception:
             pass
 
-qp_cols = st.columns(4)
-for idx_q, sample_nm in enumerate(["삼성전자", "오스코텍", "경남제약", "남선알미늄"]):
-    if qp_cols[idx_q].button(sample_nm, key=f"top_quick_{sample_nm}", use_container_width=True):
-        st.session_state["active_query"] = sample_nm
-        try:
-            st.query_params["q"] = sample_nm
-        except Exception:
-            pass
-        st.rerun()
+# 최근 검색종목 10개 한줄 나열 영역 (종목 조회 확정 후 최신 항목까지 즉시 반영)
+recent_bar_slot = st.container()
 
 st.markdown(
-    '<div class="quick-search-hint">📱 <b>모바일 팁:</b> 위 검색창에서 바로 조회할 수 있으며, 왼쪽 상단 <b>&gt;</b> 메뉴에서 대출금액·신용가능 증권사 수·벌점 등 상세 심사 조건을 조정할 수 있습니다.</div>',
+    '<div class="quick-search-hint">📱 <b>모바일 팁:</b> 위 검색창에서 바로 조회할 수 있으며, 왼쪽 상단 <b>&gt;</b> 메뉴에서 대출금액·담보주식수 등 상세 심사 조건을 조정할 수 있습니다.</div>',
     unsafe_allow_html=True,
 )
+
+# Open DART 미조회 경고 배너 슬롯
+dart_alert_slot = st.container()
 
 with st.sidebar:
     st.header("⚙️ 심사 조건 및 API 설정")
     dart_api_key = st.text_input("Open DART 인증키 (40자리)", value=DEFAULT_DART_KEY, type="password")
-    code_to_corp, name_to_code, code_to_name = load_dart_corp_maps(dart_api_key)
+    code_to_corp, name_to_code, code_to_name, corp_map_err = load_dart_corp_maps(dart_api_key)
     if code_to_corp:
         st.caption(f"✅ Open DART 연결 완료 ({len(code_to_corp):,}개 상장사)")
     else:
-        st.warning("DART 인증키 확인 필요 (네이버 시세는 정상 조회)")
+        st.warning(f"⚠️ Open DART 미연결: {corp_map_err or '인증키 확인 필요'}")
 
     st.divider()
     sidebar_q = st.text_input(
@@ -3068,6 +2958,7 @@ with st.sidebar:
     )
     if sidebar_q.strip() and sidebar_q.strip() != st.session_state["active_query"]:
         st.session_state["active_query"] = sidebar_q.strip()
+        st.session_state["active_code_hint"] = ""
         try:
             st.query_params["q"] = sidebar_q.strip()
         except Exception:
@@ -3080,8 +2971,6 @@ with st.sidebar:
     product_type = st.radio("상품 구분", ["일반상품", "100% 집중투자 상품"], index=0)
     loan_amount_eok = st.number_input("요청 대출금액 (억원)", min_value=0.0, max_value=100.0, value=1.0, step=0.5)
     collateral_qty = st.number_input("담보제공/보유 주식수 (주)", min_value=0, max_value=100000000, value=0, step=1000)
-    credit_brokers = st.slider("신용가능 증권사 수 (하나·NH·한투·신한·SK 중)", 0, 5, 4)
-    manual_penalty = st.number_input("KRX 최근 2년 누적벌점 (수동보정)", min_value=0.0, max_value=50.0, value=0.0, step=1.0)
 
     with st.expander("담당자 판단 · 별도락 추가 체크"):
         is_special_lock = st.checkbox("작전루머 1년 미경과 / 절대불가 별도지정 종목", value=False)
@@ -3118,18 +3007,38 @@ with st.sidebar:
     b_col1.button("🚀 실시간 심사 실행", type="primary", use_container_width=True)
     if b_col2.button("🔄 캐시 초기화", use_container_width=True, help="저장된 캐시를 비우고 네이버·DART에서 최신 시세를 다시 받아옵니다."):
         st.cache_data.clear()
+        st.session_state["last_dart_popup_sig"] = ""
         st.rerun()
 
 candidates = search_stock_candidates(query_input, name_to_code, code_to_name)
 if not candidates:
+    # 검색 실패 시에도 기존 최근 검색종목 바는 표시
+    with recent_bar_slot:
+        rec_list = st.session_state.get("recent_stocks", [])[:10]
+        if rec_list:
+            st.markdown('<div class="recent-stocks-label">🕘 최근 검색종목 (최대 10개)</div><div class="recent-stocks-marker"></div>', unsafe_allow_html=True)
+            r_cols = st.columns(len(rec_list))
+            for i_r, r_item in enumerate(rec_list):
+                if r_cols[i_r].button(r_item["name"], key=f"recent_stock_fail_{i_r}_{r_item['code']}"):
+                    st.session_state["active_query"] = r_item["name"]
+                    st.session_state["active_code_hint"] = r_item["code"]
+                    try:
+                        st.query_params["q"] = r_item["name"]
+                    except Exception:
+                        pass
+                    st.rerun()
     st.error(f"'{query_input}'에 해당하는 국내 상장종목을 찾지 못했습니다.")
     st.stop()
 
 if len(candidates) > 1:
     opt_labels = [f"{c['name']} ({c['code']}) {c['market']}".strip() for c in candidates]
+    code_hint = st.session_state.get("active_code_hint", "")
     default_idx = next(
-        (i for i, c in enumerate(candidates) if c["name"].strip().upper() == query_input.strip().upper() or c["code"] == query_input.strip()),
-        0,
+        (i for i, c in enumerate(candidates) if code_hint and c["code"] == code_hint),
+        next(
+            (i for i, c in enumerate(candidates) if c["name"].strip().upper() == query_input.strip().upper() or c["code"] == query_input.strip()),
+            0,
+        ),
     )
     chosen_label = st.selectbox("조회할 종목을 선택하세요:", opt_labels, index=default_idx)
     selected = candidates[opt_labels.index(chosen_label)]
@@ -3145,7 +3054,16 @@ with st.spinner(f"🔄 [{selected['name']} ({target_code})] 네이버증권 · O
         naver["종목명"] = selected["name"]
     if not naver["시장구분"] and selected["market"]:
         naver["시장구분"] = "코스닥" if "KOSDAQ" in selected["market"].upper() or "코스닥" in selected["market"] else "코스피"
-    dart = fetch_dart_all(target_code, corp_code, dart_api_key)
+
+    # 최근 검색종목 10개 이력 자동 갱신
+    st.session_state["recent_stocks"] = update_recent_stocks(
+        st.session_state.get("recent_stocks", []),
+        target_code,
+        naver["종목명"] or selected["name"],
+        max_items=10,
+    )
+
+    dart = fetch_dart_all(target_code, corp_code, dart_api_key, corp_err_msg=corp_map_err)
 
     # 네이버에서 상장주식수를 못 가져온 경우 DART 발행주식총수로 보완 후 전일 시가총액 재계산
     if pd.isna(naver["상장주식수"]) and pd.notna(dart.get("dart_상장주식수")):
@@ -3167,8 +3085,6 @@ with st.spinner(f"🔄 [{selected['name']} ({target_code})] 네이버증권 · O
         "product_type": product_type,
         "loan_amount_eok": loan_amount_eok,
         "collateral_qty": collateral_qty,
-        "credit_brokers": credit_brokers,
-        "manual_penalty": manual_penalty,
         "is_special_lock": is_special_lock,
         "multi_account_over_3eok": multi_account_over_3eok,
         "single_acct_not_allowed": single_acct_not_allowed,
@@ -3181,12 +3097,51 @@ with st.spinner(f"🔄 [{selected['name']} ({target_code})] 네이버증권 · O
     krx_cls = evaluate_krx_classification(naver, dart, news_data, rms_params)
     rms = evaluate_integrated_rms(naver, dart, rms_params, news_data=news_data, krx_cls=krx_cls)
 
+# 상단 검색창 바로 아래: 최근 검색종목 10개 한줄 나열
+with recent_bar_slot:
+    rec_list = st.session_state.get("recent_stocks", [])[:10]
+    if rec_list:
+        st.markdown(
+            f'<div class="recent-stocks-label">🕘 최근 검색종목 ({len(rec_list)}/10)</div><div class="recent-stocks-marker"></div>',
+            unsafe_allow_html=True,
+        )
+        r_cols = st.columns(len(rec_list))
+        for i_r, r_item in enumerate(rec_list):
+            is_cur = (r_item["code"] == target_code)
+            btn_type = "primary" if is_cur else "secondary"
+            if r_cols[i_r].button(r_item["name"], key=f"recent_stock_{i_r}_{r_item['code']}", type=btn_type):
+                st.session_state["active_query"] = r_item["name"]
+                st.session_state["active_code_hint"] = r_item["code"]
+                try:
+                    st.query_params["q"] = r_item["name"]
+                except Exception:
+                    pass
+                st.rerun()
+
+# Open DART 미조회 시 알림 팝업 + 상단 경고 배너 표시
+if not dart.get("dart_ok", False):
+    dart_err_reason = dart.get("dart_error_reason") or "Open DART 공시·재무 데이터를 조회하지 못했습니다."
+    popup_sig = f"{target_code}|{dart_err_reason}"
+    with dart_alert_slot:
+        da_c1, da_c2 = st.columns([4.2, 1.0])
+        da_c1.error(f"⚠️ **Open DART 미조회 알림:** {dart_err_reason}")
+        reopen_popup = da_c2.button("🔔 알림 팝업 보기", key="reopen_dart_popup_btn", use_container_width=True)
+    if reopen_popup or st.session_state.get("last_dart_popup_sig") != popup_sig:
+        st.session_state["last_dart_popup_sig"] = popup_sig
+        try:
+            st.toast(f"⚠️ Open DART 미조회: {naver['종목명']} ({target_code})", icon="⚠️")
+        except Exception:
+            pass
+        show_dart_alert_popup(naver["종목명"], target_code, dart_err_reason)
+
 # ==============================================================================
 # 상단 통합 RMS 최종 판정 배너
 # ==============================================================================
 box_cls = f"verdict-{rms['level']}"
 pill_cls = "pill-red" if rms["level"] == "reject" else ("pill-amber" if rms["level"] == "caution" else "pill-green")
 alert_pills = "".join([f' &nbsp;<span class="pill-red">🚨 {b}</span>' for b in naver["네이버상태배지"]])
+if not dart.get("dart_ok", False):
+    alert_pills += ' &nbsp;<span class="pill-amber">⚠️ Open DART 미조회</span>'
 if dart["감사의견_2연속미달"]:
     alert_pills += ' &nbsp;<span class="pill-red">⛔ 2연속 감사의견 미달 (즉시상폐 요건)</span>'
 if rms["delist_2027_fail"]:
@@ -3209,10 +3164,9 @@ st.markdown(f"""
         <div><span class="{pill_cls}" style="font-size:0.95rem; padding:6px 14px;">최종 판정: {rms['verdict']}</span></div>
     </div>
     <div class="verdict-sub">
-        <b>개인별 한도:</b> {rms['personal_limit']} &nbsp;|&nbsp;
         <b>KRX 거래소 분류:</b> {krx_cls['krx_grade']} &nbsp;|&nbsp;
         <b>1단계 절대불가:</b> {len(rms['absolute_fails'])}건 &nbsp;|&nbsp;
-        <b>3단계 담당자판단:</b> {len(rms['mgr_fails'])}/8건 &nbsp;|&nbsp;
+        <b>3단계 담당자판단:</b> {len(rms['mgr_fails'])}/{len(rms['mgr_checks'])}건 &nbsp;|&nbsp;
         <b>상폐 스트레스테스트(2026~2029):</b> {"전 단계 충족" if not rms['delist_future_fail_years'] else ", ".join(rms['delist_future_fail_years']) + "년 미달 위험"} &nbsp;|&nbsp;
         <b>중요이슈 기사({news_lookback_days}일):</b> {news_data['total_issue_cnt']}건 (고위험 {news_data['high_risk_cnt']}건)
     </div>
@@ -3404,7 +3358,10 @@ st.dataframe(pd.DataFrame([{
     "최대주주 변경(1년)": f"{dart['최대주주변경횟수_1년']}회",
     "최대주주 담보공시(2년)": f"{len([x for x in dart['최대주주담보현황'] if x['유형']=='주식담보제공'])}건",
     "전환사채(CB) 총액": f"{dart['cb_total_eok']:,.1f}억원 ({rms['cb_ratio']:.1f}%)",
-    "최근2년 벌점": f"{len(dart['벌점공시목록_2년'])}건 (적용 {max(dart['추정벌점합계'], manual_penalty):.1f}점)",
+    "최근2년 벌점 (DART)": (
+        f"{len(dart['벌점공시목록_2년'])}건 (2년 누적 {dart['추정벌점합계']:.1f}점)"
+        if dart.get("dart_ok") else "Open DART 미조회"
+    ),
     "최근2년 소송/횡령·배임": f"{len(dart['소송횡령배임목록_2년'])}건",
 }]), use_container_width=True, hide_index=True)
 
@@ -3555,7 +3512,7 @@ st.markdown('<div class="sec-hdr">6. RMS 검토의견 (스탁론 리스크관리
 s_tab1, s_tab2, s_tab3 = st.tabs([
     f"① 절대불가요건 ({len(rms['absolute_fails'])}건 저촉)",
     "② 허용요건 점검 (사후보고 X · 담보/인출)",
-    f"③ 담당자판단 ({len(rms['mgr_fails'])}/8건 · 3건↑불가)",
+    f"③ 담당자판단 ({len(rms['mgr_fails'])}/{len(rms['mgr_checks'])}건 · 3건↑불가)",
 ])
 
 with s_tab1:
@@ -3603,199 +3560,9 @@ with s_tab3:
 st.markdown("**📝 최종 RMS 통합 검토의견서 (품의·결재 복사용)**")
 st.text_area("RMS 통합 검토의견서", value=rms["summary_text"], height=215, label_visibility="collapsed")
 
-# ==============================================================================
-# SECTION 7: 엑셀(.xlsx) 다운로드 & 구글 스프레드시트 팀 공유
-# ==============================================================================
-st.markdown('<div class="sec-hdr">7. 보고서 저장 및 구글 스프레드시트 공유</div>', unsafe_allow_html=True)
-
-share_col1, share_col2 = st.columns([1.0, 1.25])
-
-with share_col1:
-    st.markdown("**📥 방법 1. 엑셀(.xlsx) · CSV 다운로드 (API 설정 없이 30초 공유)**")
-    excel_bytes = build_single_stock_excel(
-        naver, dart, rms, fin_annual_view, fin_quarter_view, news_data=news_data, krx_cls=krx_cls
-    )
-    fname_base = f"RMS_통합심사_{naver['종목명']}_{target_code}_{datetime.datetime.now().strftime('%Y%m%d')}"
-    st.download_button(
-        label=f"📥 [{naver['종목명']}] 통합 RMS·상폐심사 엑셀(.xlsx) 다운로드",
-        data=excel_bytes,
-        file_name=f"{fname_base}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        type="primary",
-        use_container_width=True,
-    )
-
-    # 구글시트 1줄 빠른 붙여넣기용 CSV
-    quick_csv_df = pd.DataFrame([{
-        "심사일시": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "종목코드": naver["종목코드"],
-        "종목명": naver["종목명"],
-        "시장구분": rms["market"],
-        "업종": naver["업종"],
-        "전일종가(원)": naver["전일종가"],
-        "전일시가총액(억원)": naver["전일시가총액_억원"],
-        "5일평균거래량(주)": naver["5일평균거래량"],
-        "PER": naver["PER"],
-        "FWD_PER_12M": naver["FWD_PER_12M"],
-        "감사의견": dart["감사의견"],
-        "관리종목여부": dart["관리종목여부"],
-        "CB총액(억원)": dart["cb_total_eok"],
-        "시총대비CB비중(%)": round(rms["cb_ratio"], 2),
-        "중요이슈기사(건)": news_data["total_issue_cnt"],
-        "KRX분류판정": krx_cls["krx_grade"],
-        "최종RMS판정": rms["verdict"],
-        "개인별대출한도": rms["personal_limit"],
-    }])
-    st.download_button(
-        label=f"📄 [{naver['종목명']}] 구글시트 빠른 가져오기용 CSV 다운로드",
-        data=quick_csv_df.to_csv(index=False).encode("utf-8-sig"),
-        file_name=f"{fname_base}_요약.csv",
-        mime="text/csv",
-        use_container_width=True,
-    )
-
-    st.info(
-        "**💡 별도 API 없이 바로 공유하기:**\n"
-        "1. 위 **엑셀(.xlsx) 다운로드** 버튼을 눌러 저장합니다.\n"
-        "2. [Google Drive](https://drive.google.com)에 끌어다 올린 뒤 파일을 열어 상단 **`Google 스프레드시트로 열기`**를 클릭합니다.\n"
-        "3. 우측 상단 **`공유`** 버튼으로 팀원에게 링크를 공유합니다."
-    )
-
-with share_col2:
-    st.markdown("**☁️ 방법 2. 구글 스프레드시트 원클릭 자동 동기화 (내 계정 바로 저장)**")
-    if not HAS_GSPREAD:
-        st.warning(
-            "구글 스프레드시트 원클릭 동기화를 사용하려면 명령 프롬프트(`cmd`)에서 아래 패키지를 1회 설치한 뒤 대시보드를 재실행해 주세요:\n\n"
-            "`python -m pip install gspread google-auth`"
-        )
-    else:
-        st.caption(
-            "💡 **Google Drive API 403 오류 방지 구조:** 내 구글 계정에서 빈 시트를 만들고 서비스계정 이메일을 **편집자**로 공유한 뒤 "
-            "URL을 넣으면 **Google Sheets API만으로** 즉시 동기화됩니다. (종목을 바꿔 조회해도 설정이 유지됩니다)"
-        )
-
-        # 세션 상태 유지 + Streamlit Cloud Secrets(gcp_service_account / DEFAULT_GSHEET_URL) 자동 연동
-        if "gs_sa_info" not in st.session_state:
-            try:
-                st.session_state["gs_sa_info"] = dict(st.secrets["gcp_service_account"]) if "gcp_service_account" in st.secrets else None
-            except Exception:
-                st.session_state["gs_sa_info"] = None
-        if "gs_sheet_url" not in st.session_state:
-            st.session_state["gs_sheet_url"] = DEFAULT_GSHEET_URL
-
-        sa_file = st.file_uploader(
-            "① Google 서비스계정 JSON 키 파일 업로드",
-            type=["json"],
-            key="gs_sa_uploader",
-        )
-        if sa_file is not None:
-            try:
-                st.session_state["gs_sa_info"] = json.loads(sa_file.getvalue().decode("utf-8"))
-            except Exception as je:
-                st.error(f"JSON 키 파일 형식이 올바르지 않습니다: {je}")
-
-        sa_info_parsed = st.session_state["gs_sa_info"]
-        if sa_info_parsed:
-            sa_email = sa_info_parsed.get("client_email", "")
-            sa_pid = sa_info_parsed.get("project_id", "")
-            if sa_email:
-                st.markdown("**② 내 구글 시트 [공유 → 편집자]에 추가할 서비스계정 이메일 (복사):**")
-                st.code(sa_email, language=None)
-                st.markdown(
-                    "👉 **[새 구글 스프레드시트 바로 만들기 (sheets.new)](https://sheets.new)** "
-                    "→ 우측 상단 **`공유`** → 위 이메일을 **`편집자`**로 추가 후 URL 복사"
-                )
-                if sa_pid:
-                    st.caption(
-                        f"※ 최초 1회 [Google Sheets API 사용 설정 확인](https://console.cloud.google.com/apis/library/sheets.googleapis.com?project={sa_pid})이 켜져 있어야 합니다."
-                    )
-
-        sheet_url_input = st.text_input(
-            "③ 내 구글 스프레드시트 URL 붙여넣기 (권장 · Drive API 불필요)",
-            value=st.session_state["gs_sheet_url"],
-            placeholder="https://docs.google.com/spreadsheets/d/...",
-            help="내 구글 계정에서 만든 빈 시트 URL을 넣으면 본인 구글 드라이브에 바로 기록됩니다.",
-        )
-        st.session_state["gs_sheet_url"] = sheet_url_input
-
-        opt_c1, opt_c2 = st.columns(2)
-        append_history_log = opt_c1.checkbox(
-            "📋 심사이력 누적로그 탭에 1행 추가",
-            value=True,
-            help="조회한 여러 종목의 심사 결과를 `00_심사이력_누적로그` 탭에 계속 쌓아 팀과 공유합니다.",
-        )
-        sync_detail_tabs = opt_c2.checkbox(
-            "📑 현재 종목 상세표(10개 탭) 갱신",
-            value=True,
-            help="현재 종목의 요약·RMS·KRX기준·5년재무·CB·위험공시·이슈기사 전체 탭을 최신화합니다.",
-        )
-
-        share_emails_raw = st.text_input(
-            "④ 추가 공유할 팀원 구글 이메일 (선택 · 비워두면 시트에서 직접 공유)",
-            value="",
-            placeholder="비워두셔도 됩니다 (필요시 쉼표로 구분 입력)",
-        )
-
-        if st.button(f"☁️ [{naver['종목명']}] 구글 스프레드시트로 지금 동기화", type="primary", use_container_width=True):
-            if sa_info_parsed is None:
-                st.error("먼저 ① Google 서비스계정 JSON 키 파일을 업로드해 주세요.")
-            elif not append_history_log and not sync_detail_tabs:
-                st.warning("최소 1개 이상의 동기화 옵션(심사이력 누적로그 또는 상세표 갱신)을 체크해 주세요.")
-            elif not sheet_url_input.strip() and not share_emails_raw.strip():
-                st.warning(
-                    "⚠️ **구글 스프레드시트 URL이 비어 있습니다.**\n\n"
-                    "URL을 비워두면 Google Drive API가 필요(403 오류 원인)하며 내 드라이브가 아닌 서비스계정에 저장됩니다.\n"
-                    "1. 위 **[새 구글 스프레드시트 바로 만들기 (sheets.new)](https://sheets.new)** 를 눌러 내 계정에 빈 시트를 만듭니다.\n"
-                    "2. 우측 상단 **`공유`**에서 ②의 서비스계정 이메일을 **`편집자`**로 추가합니다.\n"
-                    "3. 시트 URL을 ③ 칸에 붙여넣고 다시 클릭해 주세요."
-                )
-            else:
-                try:
-                    emails = [e.strip() for e in share_emails_raw.split(",") if e.strip()]
-                    with st.spinner(f"☁️ [{naver['종목명']}] 분석 데이터를 구글 스프레드시트에 동기화하는 중..."):
-                        gs_url, synced_tabs, gs_warns = sync_single_stock_to_google_sheets(
-                            naver, dart, rms, krx_cls, fin_annual_view, fin_quarter_view, news_data,
-                            sa_info_parsed, sheet_url_input,
-                            append_history_log=append_history_log,
-                            sync_detail_tabs=sync_detail_tabs,
-                            share_emails=emails,
-                        )
-                    st.success(f"✅ 구글 스프레드시트 동기화 완료! (반영 탭 {len(synced_tabs)}개: {', '.join(synced_tabs[:4])}{' 등' if len(synced_tabs) > 4 else ''})")
-                    st.markdown(f"👉 **[동기화된 구글 스프레드시트 바로 열기]({gs_url})** *(우측 상단 `공유` 버튼으로 팀원에게 바로 공유하세요)*")
-                    for w in gs_warns:
-                        st.warning(w)
-                except Exception as e:
-                    cause_msg = str(e.__cause__ or e.__context__ or "")
-                    err_msg = str(e) or cause_msg or repr(e)
-                    if "DRIVE_API_OR_QUOTA_ERROR::" in err_msg:
-                        st.error(err_msg.split("DRIVE_API_OR_QUOTA_ERROR::", 1)[1])
-                    elif "sheets.googleapis.com" in err_msg or "Sheets API" in err_msg:
-                        pid = sa_info_parsed.get("project_id", "")
-                        st.error(
-                            f"❌ Google Sheets API가 아직 활성화되지 않았습니다.\n\n"
-                            f"아래 링크에서 **`사용(ENABLE)`** 버튼을 누른 뒤 1~2분 후 다시 시도해 주세요:\n"
-                            f"https://console.cloud.google.com/apis/library/sheets.googleapis.com?project={pid}\n\n"
-                            f"(상세 오류: {err_msg[:300]})"
-                        )
-                    elif "403" in err_msg or "PermissionError" in type(e).__name__ or "PERMISSION_DENIED" in err_msg:
-                        sa_em = sa_info_parsed.get("client_email", "")
-                        pid = sa_info_parsed.get("project_id", "")
-                        st.error(
-                            f"❌ 시트 편집 권한이 없거나 Google Sheets API가 꺼져 있습니다.\n\n"
-                            f"1) 입력하신 구글 스프레드시트 우측 상단 **`공유`**에서 아래 이메일을 **`편집자`**로 추가했는지 확인해 주세요:\n"
-                            f"   `{sa_em}`\n"
-                            f"2) 프로젝트(`{pid}`)의 **Google Sheets API**가 **`사용`** 상태인지 확인해 주세요.\n\n"
-                            f"(상세 오류: {err_msg[:300]})"
-                        )
-                    else:
-                        st.error(f"동기화 중 오류가 발생했습니다: {err_msg}")
-
-
-
-with st.expander("📱 모바일 · 외부 접속 및 종목별 바로가기 링크 안내"):
+with st.expander("📱 모바일 · 종목 바로가기 링크 공유 안내"):
     encoded_nm = urllib.parse.quote(str(naver["종목명"]))
     st.markdown(
-        f"- **현재 종목 바로가기 쿼리:** `?q={encoded_nm}` (배포된 대시보드 주소 뒤에 붙여서 카카오톡/메신저로 공유하면 모바일에서 바로 **`{naver['종목명']}`** 심사 화면이 열립니다)\n"
-        "- **방법 A (24시간 무료 클라우드 접속 · 추천):** GitHub에 `rms_dashboard_2026-v9.py`와 `requirements.txt`를 올린 뒤 [Streamlit Community Cloud](https://share.streamlit.io)에서 무료 배포하면 고정 HTTPS 주소로 언제 어디서나 스마트폰 접속이 가능합니다.\n"
-        "- **방법 B (사내 PC에서 즉시 외부 접속):** 함께 제공된 **`모바일_외부접속_실행.bat`**를 더블클릭하면 PC에서 대시보드와 Cloudflare 터널이 동시에 실행되어 외부·모바일 HTTPS 접속 주소(`https://xxxx.trycloudflare.com`)가 즉시 표시됩니다."
+        f"- **현재 종목 바로가기 쿼리:** `?q={encoded_nm}` "
+        f"(대시보드 주소 뒤에 붙여서 카카오톡·메신저로 공유하면 모바일에서 바로 **`{naver['종목명']}`** 심사 화면이 열립니다)"
     )
