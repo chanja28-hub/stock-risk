@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-스탁론 RMS 종목 리스크 실시간 심사 대시보드 v3.5
+스탁론 RMS 종목 리스크 실시간 심사 대시보드 v3.8 (반응형 자동 글씨크기 조절 · 초고속 로딩판)
 - 반영 기준:
   1) [2025.01 관계기관 합동] 상장폐지 제도 개선방안 (2026~2029 시총/매출 단계별 상향, 2회 연속 감사의견 미달 즉시상폐,
      해소 시 실질심사, 분할재상장 존속법인 심사, 형식·실질 병행심사 및 개선기간/심의단계 축소)
@@ -8,12 +8,13 @@
      담당자판단 7개 중 3개↑ 불가)
   3) [KRX 한국거래소 상장규정] 코스피(제47·48·49조) / 코스닥(제53·54·56조) 관리종목 편입 및 상장폐지 실질심사 분류기준
      + 2026.02/05 개혁방안(동전주 1,000원↓, 반기 완전자본잠식, 1년 누적벌점 10점↑, 하반기 시총 상향 및 2026.12 이익면제 참고)
-- 실시간 파싱 출처:
-  * 네이버증권: 시세, 업종, 전일 시가총액(전일종가×상장주식수), 전일종가, 5일평균거래량·거래대금, 10일이평선·변동성, PER, 12M FWD PER, 연간/분기 재무
-  * Open DART: 5개년 사업보고서 정밀 재무(매출·영업이익·법인세차감전손익·순이익·자본금·자본총계·자본잠식률),
-               최근 2개년 감사의견 연속 미달 여부, 관리/환기/상폐/분할 공시, 최대주주 담보·변경, 전환사채(CB), 최근 2년 누적벌점(공시원문 추출)·소송
-               (미조회 시 자동 알림 팝업)
-  * 중요이슈 뉴스: 네이버증권 종목뉴스 + 구글뉴스 RSS(intitle) 실시간 파싱 (본문 단순언급·시황묶음·타사비교 제외, 조회종목 직접대상 기사만 엄선)
+- 초고속 로딩 최적화 (v3.7):
+  * Open DART 재무 경량화: 대형 fnlttSinglAcntAll(7~14회) -> 경량 fnlttSinglAcnt(2~3회, 3개년+CFS/OFS 1회 동시수신, 단일 왕복 완료)
+  * 네이버증권 150KB HTML(main.naver) 조건부 폴백 전환: 핵심 5개 JSON/XML API만 병렬 호출해 CPU·네트워크 부하 대폭 절감
+  * 종목 검색 0ms 즉시 매칭: 최근종목·6자리코드·DART 정확일치 종목명은 네이버 자동완성 호출 없이 즉시 조회 시작
+  * DART 상장사 맵 Zero-Copy 캐시(메모리 참조 + 디스크 임시캐시): 매 리런 딕셔너리 복사 제거
+  * 구글뉴스 RSS 2.8초 하드 데드라인(비차단 종료) + 사이드바 '초고속 모드(네이버뉴스만 조회)' 옵션 제공
+  * 실시간 소스별 소요시간(네이버·DART·뉴스) 투명 표시
 
 실행 방법:
   python -m pip install streamlit requests beautifulsoup4 pandas lxml plotly
@@ -23,16 +24,24 @@
 import io
 import os
 import re
+import json
 import time
+import hashlib
+import inspect
 import zipfile
+import tempfile
 import datetime
 import html
+import threading
 import warnings
 import urllib.parse
 import email.utils
 import xml.etree.ElementTree as ET
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 
 import requests
+from requests.adapters import HTTPAdapter
 import pandas as pd
 import numpy as np
 from bs4 import BeautifulSoup
@@ -157,17 +166,328 @@ st.markdown("""
         padding: 4px 11px; border-radius: 14px; font-weight: 700; font-size: 0.83rem; display: inline-block;
     }
 
-    /* KPI 지표 카드 (다크모드 흰 글씨 가시성 문제 해결: Streamlit 테마 변수 적용) */
+    /* KPI 지표 카드 (기본 st.metric도 화면 크기에 맞춰 자동 축소·줄바꿈 지원) */
     div[data-testid="stMetric"] {
         background-color: var(--secondary-background-color);
         border: 1px solid rgba(148, 163, 184, 0.32);
-        padding: 10px 14px;
+        padding: 10px 12px;
         border-radius: 8px;
+        container-type: inline-size;
     }
     div[data-testid="stMetric"] [data-testid="stMetricLabel"],
-    div[data-testid="stMetric"] [data-testid="stMetricLabel"] p,
-    div[data-testid="stMetric"] [data-testid="stMetricValue"] {
+    div[data-testid="stMetric"] [data-testid="stMetricLabel"] p {
         color: var(--text-color) !important;
+        font-size: clamp(0.72rem, 0.66rem + 0.25vw, 0.86rem) !important;
+        white-space: normal !important;
+        overflow: visible !important;
+        text-overflow: clip !important;
+        line-height: 1.3 !important;
+    }
+    div[data-testid="stMetric"] [data-testid="stMetricValue"],
+    div[data-testid="stMetric"] [data-testid="stMetricValue"] > div {
+        color: var(--text-color) !important;
+        font-size: clamp(0.92rem, 0.78rem + 0.75vw, 1.48rem) !important;
+        white-space: normal !important;
+        overflow: visible !important;
+        text-overflow: clip !important;
+        word-break: keep-all !important;
+        overflow-wrap: anywhere !important;
+        line-height: 1.25 !important;
+    }
+    @supports (font-size: 1cqi) {
+        div[data-testid="stMetric"] [data-testid="stMetricValue"],
+        div[data-testid="stMetric"] [data-testid="stMetricValue"] > div {
+            font-size: clamp(0.88rem, 11cqi, 1.48rem) !important;
+        }
+    }
+
+    /* =========================================================================
+       반응형 자동 폰트 조절 KPI 카드 그리드 (기본정보 & KRX 거래소 분류기준)
+       ========================================================================= */
+    .kpi-grid-basic {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(152px, 1fr));
+        gap: 10px;
+        margin-bottom: 12px;
+    }
+    .kpi-grid-krx {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+        gap: 10px;
+        margin-bottom: 12px;
+    }
+    .kpi-card {
+        background-color: var(--secondary-background-color);
+        border: 1px solid rgba(148, 163, 184, 0.34);
+        border-radius: 10px;
+        padding: 11px 13px;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        min-width: 0;
+        container-type: inline-size;
+        transition: border-color 0.15s ease;
+    }
+    .kpi-card-wide {
+        grid-column: span 2;
+    }
+    .kpi-card-pass {
+        border-left: 5px solid #22C55E;
+        background-color: rgba(22, 163, 74, 0.08);
+    }
+    .kpi-card-caution {
+        border-left: 5px solid #F59E0B;
+        background-color: rgba(217, 119, 6, 0.10);
+    }
+    .kpi-card-reject {
+        border-left: 5px solid #EF4444;
+        background-color: rgba(220, 38, 38, 0.10);
+    }
+    .kpi-label {
+        font-size: clamp(0.70rem, 0.66rem + 0.22vw, 0.84rem);
+        font-weight: 600;
+        color: var(--text-color);
+        opacity: 0.78;
+        margin-bottom: 5px;
+        line-height: 1.3;
+        word-break: keep-all;
+    }
+    .kpi-value {
+        font-size: clamp(0.95rem, 0.78rem + 0.82vw, 1.50rem);
+        font-weight: 800;
+        color: var(--text-color);
+        line-height: 1.25;
+        letter-spacing: -0.02em;
+        white-space: normal;
+        word-break: keep-all;
+        overflow-wrap: anywhere;
+    }
+    .kpi-value-long {
+        font-size: clamp(0.86rem, 0.72rem + 0.65vw, 1.26rem);
+    }
+    .kpi-value-text {
+        font-size: clamp(0.84rem, 0.76rem + 0.42vw, 1.15rem);
+        font-weight: 800;
+        color: var(--text-color);
+        line-height: 1.35;
+        white-space: normal;
+        word-break: keep-all;
+        overflow-wrap: anywhere;
+    }
+    @supports (font-size: 1cqi) {
+        .kpi-value {
+            font-size: clamp(0.90rem, 11.5cqi, 1.48rem);
+        }
+        .kpi-value-long {
+            font-size: clamp(0.82rem, 9.2cqi, 1.24rem);
+        }
+        .kpi-value-text {
+            font-size: clamp(0.82rem, 5.2cqi, 1.15rem);
+        }
+    }
+    .kpi-sub {
+        margin-top: 5px;
+        font-size: clamp(0.68rem, 0.64rem + 0.18vw, 0.78rem);
+        color: var(--text-color);
+        opacity: 0.82;
+        line-height: 1.3;
+        word-break: keep-all;
+    }
+    .kpi-delta-warn {
+        display: inline-block;
+        margin-top: 5px;
+        padding: 2px 8px;
+        border-radius: 10px;
+        font-size: clamp(0.68rem, 0.64rem + 0.16vw, 0.76rem);
+        font-weight: 700;
+        background-color: rgba(245, 158, 11, 0.20);
+        color: var(--text-color);
+        width: fit-content;
+    }
+    .kpi-delta-ok {
+        display: inline-block;
+        margin-top: 5px;
+        padding: 2px 8px;
+        border-radius: 10px;
+        font-size: clamp(0.68rem, 0.64rem + 0.16vw, 0.76rem);
+        font-weight: 600;
+        background-color: rgba(34, 197, 94, 0.16);
+        color: var(--text-color);
+        width: fit-content;
+    }
+
+    /* 기본정보 12항목 반응형 키-값 그리드 (화면 크기별 6열 -> 4열 -> 3열 -> 2열 자동 전환) */
+    .info-kv-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+        gap: 1px;
+        background-color: rgba(148, 163, 184, 0.30);
+        border: 1px solid rgba(148, 163, 184, 0.36);
+        border-radius: 8px;
+        overflow: hidden;
+        margin-bottom: 12px;
+    }
+    .info-kv-item {
+        background-color: var(--background-color);
+        padding: 8px 10px;
+        min-width: 0;
+        container-type: inline-size;
+    }
+    .info-kv-k {
+        font-size: clamp(0.67rem, 0.63rem + 0.18vw, 0.77rem);
+        font-weight: 600;
+        color: var(--text-color);
+        opacity: 0.72;
+        margin-bottom: 3px;
+        line-height: 1.25;
+        word-break: keep-all;
+    }
+    .info-kv-v {
+        font-size: clamp(0.80rem, 0.72rem + 0.38vw, 0.96rem);
+        font-weight: 700;
+        color: var(--text-color);
+        line-height: 1.3;
+        word-break: keep-all;
+        overflow-wrap: anywhere;
+    }
+    @supports (font-size: 1cqi) {
+        .info-kv-v {
+            font-size: clamp(0.78rem, 8.8cqi, 0.96rem);
+        }
+    }
+
+    /* KRX 거래소 분류기준 반응형 자동 글씨조절 테이블 */
+    .resp-table-wrap {
+        width: 100%;
+        border: 1px solid rgba(148, 163, 184, 0.34);
+        border-radius: 8px;
+        overflow: hidden;
+        margin-bottom: 10px;
+    }
+    .resp-table {
+        width: 100%;
+        border-collapse: collapse;
+        table-layout: auto;
+        font-size: clamp(0.73rem, 0.64rem + 0.36vw, 0.89rem);
+        color: var(--text-color);
+        line-height: 1.42;
+    }
+    .resp-table thead th {
+        background-color: var(--secondary-background-color);
+        color: var(--text-color);
+        font-weight: 700;
+        text-align: left;
+        padding: 9px 10px;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.38);
+        white-space: nowrap;
+        font-size: clamp(0.71rem, 0.63rem + 0.32vw, 0.85rem);
+    }
+    .resp-table tbody td {
+        padding: 8px 10px;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+        vertical-align: middle;
+        white-space: normal;
+        word-break: keep-all;
+        overflow-wrap: anywhere;
+    }
+    .resp-table tbody tr:last-child td {
+        border-bottom: none;
+    }
+    .resp-table tbody tr.rt-red {
+        background-color: rgba(239, 68, 68, 0.16);
+        font-weight: 600;
+    }
+    .resp-table tbody tr.rt-amber {
+        background-color: rgba(245, 158, 11, 0.16);
+        font-weight: 600;
+    }
+    .resp-table tbody tr.rt-purple {
+        background-color: rgba(168, 85, 247, 0.16);
+        font-weight: 600;
+    }
+    .resp-table tbody tr.rt-slate {
+        background-color: rgba(148, 163, 184, 0.15);
+    }
+    .resp-table td.rt-status-cell {
+        white-space: nowrap;
+        font-weight: 700;
+    }
+
+    /* 탭 라벨 및 배너 제목도 화면 크기에 따라 유동 축소 */
+    .main-banner h1 {
+        font-size: clamp(1.08rem, 0.9rem + 1.0vw, 1.55rem) !important;
+    }
+    .sec-hdr {
+        font-size: clamp(0.95rem, 0.85rem + 0.45vw, 1.14rem) !important;
+    }
+    button[data-baseweb="tab"] p {
+        font-size: clamp(0.76rem, 0.70rem + 0.25vw, 0.92rem) !important;
+    }
+
+    @media (max-width: 720px) {
+        .kpi-grid-basic {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 8px;
+        }
+        .kpi-grid-krx {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 8px;
+        }
+        .kpi-card-wide {
+            grid-column: 1 / -1;
+        }
+        .info-kv-grid {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .kpi-card {
+            padding: 9px 10px;
+        }
+    }
+
+    /* 좁은 모바일·분할화면(640px 이하)에서 KRX 테이블을 카드형 행으로 자동 전환 -> 글씨 깨짐·잘림 완전 방지 */
+    @media (max-width: 640px) {
+        .resp-table-wrap {
+            border: none;
+            background: transparent;
+        }
+        .resp-table, .resp-table tbody, .resp-table tr, .resp-table td {
+            display: block;
+            width: 100%;
+        }
+        .resp-table thead {
+            display: none;
+        }
+        .resp-table tbody tr {
+            border: 1px solid rgba(148, 163, 184, 0.34);
+            border-radius: 8px;
+            margin-bottom: 8px;
+            padding: 6px 10px;
+            background-color: var(--secondary-background-color);
+        }
+        .resp-table tbody td {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            gap: 10px;
+            padding: 5px 2px;
+            border-bottom: 1px dashed rgba(148, 163, 184, 0.22);
+            text-align: right;
+            font-size: clamp(0.76rem, 3.3vw, 0.86rem);
+        }
+        .resp-table tbody td:last-child {
+            border-bottom: none;
+        }
+        .resp-table tbody td::before {
+            content: attr(data-label);
+            font-weight: 700;
+            opacity: 0.76;
+            text-align: left;
+            flex: 0 0 36%;
+            word-break: keep-all;
+        }
+        .resp-table td.rt-status-cell {
+            white-space: normal;
+        }
     }
 
     /* 상단 빠른 검색 카드 및 최근 검색종목 10개 한줄 나열 */
@@ -254,9 +574,6 @@ st.markdown("""
         }
         div[data-testid="stMetric"] {
             padding: 8px 10px !important;
-        }
-        div[data-testid="stMetric"] [data-testid="stMetricValue"] {
-            font-size: 1.15rem !important;
         }
         button[kind="primary"], button[kind="secondary"] {
             min-height: 42px !important;
@@ -383,6 +700,100 @@ PC_HEADERS = {
     "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
     "Referer": "https://finance.naver.com/",
 }
+
+
+# ==============================================================================
+# 시스템 효율화 인프라: HTTP 커넥션 풀 · 스레드 안전 TTL 캐시 · 보안 마스킹
+# ==============================================================================
+def sanitize_error_msg(msg):
+    """오류 문구 내 Open DART 인증키(crtfc_key) 노출 방지 마스킹"""
+    if not msg:
+        return ""
+    s = str(msg)
+    s = re.sub(r"(crtfc_key=)[^&\s'\"\\)]+", r"\1***", s, flags=re.IGNORECASE)
+    return s
+
+
+def make_soup(html_txt):
+    """lxml 파서 우선 사용(html.parser 대비 5~10배 고속), 미설치 시 자동 폴백"""
+    try:
+        return BeautifulSoup(html_txt, "lxml")
+    except Exception:
+        return BeautifulSoup(html_txt, "html.parser")
+
+
+def _build_pooled_session(pool_size=24):
+    s = requests.Session()
+    adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+    s.mount("https://", adapter)
+    s.mount("http://", adapter)
+    return s
+
+
+if hasattr(st, "cache_resource"):
+    @st.cache_resource(show_spinner=False)
+    def get_http_sessions():
+        return {
+            "naver": _build_pooled_session(24),
+            "dart": _build_pooled_session(24),
+            "news": _build_pooled_session(16),
+        }
+
+    @st.cache_resource(show_spinner=False)
+    def _get_ttl_cache_store():
+        return {"lock": threading.Lock(), "data": OrderedDict()}
+else:
+    _FALLBACK_SESSIONS = None
+    _FALLBACK_CACHE = {"lock": threading.Lock(), "data": OrderedDict()}
+
+    def get_http_sessions():
+        global _FALLBACK_SESSIONS
+        if _FALLBACK_SESSIONS is None:
+            _FALLBACK_SESSIONS = {
+                "naver": _build_pooled_session(24),
+                "dart": _build_pooled_session(24),
+                "news": _build_pooled_session(16),
+            }
+        return _FALLBACK_SESSIONS
+
+    def _get_ttl_cache_store():
+        return _FALLBACK_CACHE
+
+
+def ttl_cache_get(key, ttl_sec):
+    store = _get_ttl_cache_store()
+    now_ts = time.monotonic()
+    with store["lock"]:
+        entry = store["data"].get(key)
+        if entry is None:
+            return False, None
+        ts, val = entry
+        if (now_ts - ts) > ttl_sec:
+            store["data"].pop(key, None)
+            return False, None
+        store["data"].move_to_end(key)
+        return True, val
+
+
+def ttl_cache_set(key, val, max_entries=160):
+    store = _get_ttl_cache_store()
+    now_ts = time.monotonic()
+    with store["lock"]:
+        store["data"][key] = (now_ts, val)
+        store["data"].move_to_end(key)
+        while len(store["data"]) > max_entries:
+            store["data"].popitem(last=False)
+
+
+def clear_all_caches():
+    """Streamlit cache_data 및 내부 병렬 TTL 캐시 일괄 초기화"""
+    try:
+        st.cache_data.clear()
+    except Exception:
+        pass
+    store = _get_ttl_cache_store()
+    with store["lock"]:
+        store["data"].clear()
 
 
 # ==============================================================================
@@ -543,8 +954,124 @@ def style_status_rows(df, status_col):
     return df_clean.style.apply(_row_style, axis=1)
 
 
+def _classify_status_row_class(val_str):
+    """style_status_rows와 동일한 기준으로 HTML 행 강조 CSS 클래스 반환"""
+    val = str(val_str or "").strip()
+    normal_tokens = ("통과", "정상", "안전", "허용 가능", "허용요건 충족", "해당없음", "일반")
+    if any(tok in val for tok in normal_tokens) and not any(
+        bad in val for bad in ("불가", "미충족", "미달", "위험", "저촉", "해당 (")
+    ):
+        return ""
+    if "충족" in val and "미충족" not in val:
+        return ""
+    if any(info_tok in val for info_tok in ("1심", "2심", "K-OTC")):
+        return ""
+    if "확인불가" in val:
+        return "rt-slate"
+    if any(k in val for k in ("🔴", "❌", "⛔", "🚨", "불가", "미충족", "저촉", "즉시상폐", "완전자본잠식", "편입위험", "편입·", "지정/편입", "실질심사", "고위험")):
+        return "rt-red"
+    if any(k in val for k in ("🟣", "변동성")):
+        return "rt-purple"
+    if any(k in val for k in ("🟠", "⚠️", "🟡", "🔵", "주의", "경계", "해당", "미달", "이력", "점검", "참고", "지정키워드")):
+        return "rt-amber"
+    return "rt-slate"
+
+
+def render_kpi_cards_html(cards, grid_class="kpi-grid-basic"):
+    """
+    화면 크기에 맞춰 글씨 크기(clamp/cqi)와 열 수가 자동 조정되는 반응형 KPI 카드 그리드 HTML 생성
+    cards: list of dict(label, value, sub="", delta="", delta_kind="", is_text=False, wide=False, accent="")
+    """
+    parts = [f'<div class="{grid_class}">']
+    for c in cards:
+        lbl = html.escape(str(c.get("label", "")))
+        val = html.escape(str(c.get("value", "-")))
+        sub = html.escape(str(c.get("sub", ""))) if c.get("sub") else ""
+        delta = html.escape(str(c.get("delta", ""))) if c.get("delta") else ""
+        delta_kind = c.get("delta_kind", "ok")
+        is_text = bool(c.get("is_text", False))
+        wide = bool(c.get("wide", False))
+        accent = str(c.get("accent", "")).strip()
+
+        cls_list = ["kpi-card"]
+        if wide:
+            cls_list.append("kpi-card-wide")
+        if accent in ("pass", "caution", "reject"):
+            cls_list.append(f"kpi-card-{accent}")
+
+        if is_text:
+            val_cls = "kpi-value-text"
+        elif len(str(c.get("value", ""))) >= 11:
+            val_cls = "kpi-value kpi-value-long"
+        else:
+            val_cls = "kpi-value"
+
+        title_attr = f' title="{sub}"' if sub else ""
+        sub_html = f'<div class="kpi-sub">{sub}</div>' if sub else ""
+        delta_html = ""
+        if delta:
+            d_cls = "kpi-delta-warn" if delta_kind == "warn" else "kpi-delta-ok"
+            delta_html = f'<div class="{d_cls}">{delta}</div>'
+
+        parts.append(
+            f'<div class="{" ".join(cls_list)}"{title_attr}>'
+            f'<div class="kpi-label">{lbl}</div>'
+            f'<div class="{val_cls}">{val}</div>'
+            f'{delta_html}{sub_html}'
+            f'</div>'
+        )
+    parts.append("</div>")
+    return "".join(parts)
+
+
+def render_kv_grid_html(items):
+    """기본정보 상세 항목을 화면 크기에 따라 6열~2열로 자동 배치하고 글씨를 조절하는 반응형 키-값 그리드 HTML"""
+    parts = ['<div class="info-kv-grid">']
+    for k, v in items:
+        ek = html.escape(str(k))
+        ev = html.escape(str(v if v not in (None, "") else "-"))
+        parts.append(
+            f'<div class="info-kv-item">'
+            f'<div class="info-kv-k">{ek}</div>'
+            f'<div class="info-kv-v">{ev}</div>'
+            f'</div>'
+        )
+    parts.append("</div>")
+    return "".join(parts)
+
+
+def render_responsive_status_table(df, status_col):
+    """
+    화면 크기에 맞춰 글씨 크기 자동 축소 + 줄바꿈 + 640px 이하 모바일 카드형 전환을 지원하는
+    상태 강조 HTML 테이블 (Markdown 코드블록 오인식 방지를 위해 들여쓰기 0 유지)
+    """
+    if df is None or df.empty:
+        return ""
+    cols = list(df.columns)
+    parts = ['<div class="resp-table-wrap"><table class="resp-table"><thead><tr>']
+    for col in cols:
+        parts.append(f'<th>{html.escape(str(col))}</th>')
+    parts.append("</tr></thead><tbody>")
+
+    for _, row in df.iterrows():
+        row_cls = _classify_status_row_class(row[status_col]) if status_col in df.columns else ""
+        tr_attr = f' class="{row_cls}"' if row_cls else ""
+        parts.append(f"<tr{tr_attr}>")
+        for col in cols:
+            raw_v = row[col]
+            cell_txt = "-" if pd.isna(raw_v) else str(raw_v)
+            td_cls = ' class="rt-status-cell"' if col == status_col else ""
+            parts.append(
+                f'<td{td_cls} data-label="{html.escape(str(col))}">{html.escape(cell_txt)}</td>'
+            )
+        parts.append("</tr>")
+
+    parts.append("</tbody></table></div>")
+    return "".join(parts)
+
+
 # ==============================================================================
-# 1. DART 고유번호 매핑 및 종목 검색
+# 1. DART 고유번호 매핑 (iterparse 경량 파싱) 및 고속 종목 검색
 # ==============================================================================
 def update_recent_stocks(recent_list, code, name, max_items=10):
     """최근 검색종목 리스트를 최신순·중복제거·최대 10개로 갱신"""
@@ -570,15 +1097,30 @@ def update_recent_stocks(recent_list, code, name, max_items=10):
     return updated
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
-def load_dart_corp_maps(api_key):
-    """Open DART corpCode.xml 다운로드 -> (code->corp, name->code, code->name, err_msg)"""
-    key_s = str(api_key or "").strip()
-    if not key_s or len(key_s) < 20:
-        return {}, {}, {}, "Open DART 인증키(40자리)가 비어 있거나 형식이 올바르지 않습니다."
-    url = "https://opendart.fss.or.kr/api/corpCode.xml"
+def _get_corp_maps_disk_path(key_s):
+    key_hash = hashlib.sha256(key_s.encode("utf-8")).hexdigest()[:12]
+    return os.path.join(tempfile.gettempdir(), f"rms_dart_corp_maps_v37_{key_hash}.json")
+
+
+def _load_dart_corp_maps_raw(key_s):
+    # 1) 24시간 이내 디스크 캐시가 있으면 네트워크·XML 파싱 없이 15ms 내 즉시 로드
+    disk_path = _get_corp_maps_disk_path(key_s)
     try:
-        r = requests.get(url, params={"crtfc_key": key_s}, timeout=25)
+        if os.path.exists(disk_path) and (time.time() - os.path.getmtime(disk_path)) < 86400:
+            with open(disk_path, "r", encoding="utf-8") as f:
+                cached_obj = json.load(f)
+            c2c = cached_obj.get("code_to_corp") or {}
+            n2c = cached_obj.get("name_to_code") or {}
+            c2n = cached_obj.get("code_to_name") or {}
+            if c2c:
+                return c2c, n2c, c2n, ""
+    except Exception:
+        pass
+
+    url = "https://opendart.fss.or.kr/api/corpCode.xml"
+    session = get_http_sessions()["dart"]
+    try:
+        r = session.get(url, params={"crtfc_key": key_s}, timeout=(4, 15))
         if r.status_code != 200:
             return {}, {}, {}, f"Open DART 서버 응답 오류 (HTTP {r.status_code})"
         if not r.content.startswith(b"PK"):
@@ -587,44 +1129,72 @@ def load_dart_corp_maps(api_key):
                 st_cd = (err_root.findtext("status") or "").strip()
                 st_msg = (err_root.findtext("message") or "").strip()
                 if st_cd or st_msg:
-                    return {}, {}, {}, f"Open DART 인증/호출 오류 [{st_cd}]: {st_msg}"
+                    return {}, {}, {}, sanitize_error_msg(f"Open DART 인증/호출 오류 [{st_cd}]: {st_msg}")
             except Exception:
                 pass
             return {}, {}, {}, "Open DART 고유번호 파일(corpCode.xml) 수신에 실패했습니다."
-        with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
-            xml_bytes = zf.read(zf.namelist()[0])
-        root = ET.fromstring(xml_bytes)
+
         code_to_corp, name_to_code, code_to_name = {}, {}, {}
-        for item in root.findall("list"):
-            sc = (item.findtext("stock_code") or "").strip()
-            cc = (item.findtext("corp_code") or "").strip()
-            nm = (item.findtext("corp_name") or "").strip()
-            if len(sc) == 6 and cc:
-                code_to_corp[sc] = cc.zfill(8)
-                code_to_name[sc] = nm
-                name_to_code[nm.upper()] = sc
+        with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+            with zf.open(zf.namelist()[0]) as xml_f:
+                for _ev, elem in ET.iterparse(xml_f, events=("end",)):
+                    if elem.tag == "list":
+                        sc = (elem.findtext("stock_code") or "").strip()
+                        if len(sc) == 6:
+                            cc = (elem.findtext("corp_code") or "").strip()
+                            if cc:
+                                nm = (elem.findtext("corp_name") or "").strip()
+                                code_to_corp[sc] = cc.zfill(8)
+                                code_to_name[sc] = nm
+                                name_to_code[nm.upper()] = sc
+                        elem.clear()
+
         if not code_to_corp:
             return {}, {}, {}, "Open DART 상장사 목록이 비어 있습니다."
+
+        try:
+            with open(disk_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {"code_to_corp": code_to_corp, "name_to_code": name_to_code, "code_to_name": code_to_name},
+                    f, ensure_ascii=False,
+                )
+        except Exception:
+            pass
+
         return code_to_corp, name_to_code, code_to_name, ""
     except Exception as e:
-        return {}, {}, {}, f"Open DART 연결 실패 ({type(e).__name__}: {str(e)[:120]})"
+        err_safe = sanitize_error_msg(f"{type(e).__name__}: {str(e)[:120]}")
+        return {}, {}, {}, f"Open DART 연결 실패 ({err_safe})"
 
 
-def search_stock_candidates(query, dart_name_to_code, dart_code_to_name):
-    q = str(query).strip()
-    if not q:
-        return []
-    if re.fullmatch(r"[0-9A-Za-z]{6}", q) and q[0].isdigit():
-        name = dart_code_to_name.get(q.upper(), q.upper())
-        return [{"code": q.upper(), "name": name, "market": ""}]
+def load_dart_corp_maps(api_key):
+    """Zero-Copy 메모리 캐시(TTL 24h) + 디스크 캐시로 매 리런 딕셔너리 복사 오버헤드 제거"""
+    key_s = str(api_key or "").strip()
+    if not key_s or len(key_s) < 20:
+        return {}, {}, {}, "Open DART 인증키(40자리)가 비어 있거나 형식이 올바르지 않습니다."
+    cache_key = ("dart_corp_maps_v37", key_s[:16])
+    hit, cached = ttl_cache_get(cache_key, ttl_sec=86400)
+    if hit:
+        return cached
+    res = _load_dart_corp_maps_raw(key_s)
+    if res[0]:
+        ttl_cache_set(cache_key, res, max_entries=160)
+    return res
 
+
+def _fetch_naver_ac_cached(q):
+    cache_key = ("naver_ac", q.upper())
+    hit, cached = ttl_cache_get(cache_key, ttl_sec=600)
+    if hit:
+        return list(cached)
     results, seen = [], set()
+    session = get_http_sessions()["naver"]
     try:
-        r = requests.get(
+        r = session.get(
             "https://ac.stock.naver.com/ac",
             params={"q": q, "target": "stock"},
             headers=API_HEADERS,
-            timeout=6,
+            timeout=(2.0, 3.0),
         )
         if r.status_code == 200:
             for it in r.json().get("items", []):
@@ -637,9 +1207,41 @@ def search_stock_candidates(query, dart_name_to_code, dart_code_to_name):
                         results.append({"code": code, "name": name, "market": mkt})
     except Exception:
         pass
+    if results:
+        ttl_cache_set(cache_key, results, max_entries=200)
+    return results
+
+
+def search_stock_candidates(query, dart_name_to_code, dart_code_to_name, code_hint=""):
+    """0ms Fast Path: 최근종목(code_hint) · 6자리 코드 · DART 정확일치 종목명은 외부 API 호출 없이 즉시 반환"""
+    q = str(query).strip()
+    if not q:
+        return []
+
+    ch = str(code_hint or "").strip().upper()
+    if ch and re.fullmatch(r"[0-9A-Za-z]{6}", ch) and ch[0].isdigit():
+        name = dart_code_to_name.get(ch, q)
+        return [{"code": ch, "name": name, "market": ""}]
+
+    if re.fullmatch(r"[0-9A-Za-z]{6}", q) and q[0].isdigit():
+        name = dart_code_to_name.get(q.upper(), q.upper())
+        return [{"code": q.upper(), "name": name, "market": ""}]
+
+    if dart_name_to_code:
+        q_up = q.upper()
+        if q_up in dart_name_to_code:
+            sc = dart_name_to_code[q_up]
+            return [{"code": sc, "name": dart_code_to_name.get(sc, q), "market": ""}]
+        q_ns = re.sub(r"\s+", "", q_up)
+        if q_ns != q_up and q_ns in dart_name_to_code:
+            sc = dart_name_to_code[q_ns]
+            return [{"code": sc, "name": dart_code_to_name.get(sc, q), "market": ""}]
+
+    results = _fetch_naver_ac_cached(q)
 
     if not results and dart_name_to_code:
         q_up = q.upper()
+        seen = set()
         for nm, sc in dart_name_to_code.items():
             if q_up in nm and sc not in seen:
                 seen.add(sc)
@@ -650,11 +1252,29 @@ def search_stock_candidates(query, dart_name_to_code, dart_code_to_name):
 
 
 # ==============================================================================
-# 2. 네이버증권 실시간 파싱
+# 2. 네이버증권 실시간 병렬 파싱 (6개 엔드포인트 동시 호출 + Keep-Alive + TTL 캐시)
 # ==============================================================================
-@st.cache_data(ttl=300, show_spinner=False)
-def fetch_naver_all(code):
-    session = requests.Session()
+def _parse_naver_fin_json(data):
+    try:
+        fi = (data or {}).get("financeInfo") or {}
+        tr_list = fi.get("trTitleList") or []
+        row_list = fi.get("rowList") or []
+        if not tr_list or not row_list:
+            return pd.DataFrame()
+        col_keys = [c.get("key") for c in tr_list]
+        col_titles = [str(c.get("title", "")).strip() for c in tr_list]
+        records = {}
+        for row in row_list:
+            metric = str(row.get("title", "")).strip()
+            cmap = row.get("columns") or {}
+            records[metric] = [parse_number((cmap.get(k) or {}).get("value")) for k in col_keys]
+        return pd.DataFrame(records, index=col_titles).T
+    except Exception:
+        return pd.DataFrame()
+
+
+def _fetch_naver_all_raw(code):
+    session = get_http_sessions()["naver"]
     info = {
         "종목코드": code,
         "종목명": "",
@@ -684,9 +1304,31 @@ def fetch_naver_all(code):
         "price_history": pd.DataFrame(),
     }
 
-    try:
-        rb = session.get(f"https://m.stock.naver.com/api/stock/{code}/basic", headers=API_HEADERS, timeout=8)
-        if rb.status_code == 200:
+    def _get(url, hdrs, timeout=(2.0, 3.8)):
+        try:
+            r = session.get(url, headers=hdrs, timeout=timeout)
+            return r if r.status_code == 200 else None
+        except Exception:
+            return None
+
+    # Phase 1: 경량 JSON/XML API 5개만 동시 병렬 호출 (150KB 레거시 HTML은 누락 시에만 조건부 호출)
+    urls = {
+        "basic": (f"https://m.stock.naver.com/api/stock/{code}/basic", API_HEADERS),
+        "integration": (f"https://m.stock.naver.com/api/stock/{code}/integration", API_HEADERS),
+        "fchart": (f"https://fchart.stock.naver.com/sise.nhn?symbol={code}&timeframe=day&count=15&requestType=0", PC_HEADERS),
+        "annual": (f"https://m.stock.naver.com/api/stock/{code}/finance/annual", API_HEADERS),
+        "quarter": (f"https://m.stock.naver.com/api/stock/{code}/finance/quarter", API_HEADERS),
+    }
+
+    resps = {}
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futs = {pool.submit(_get, u, h): k for k, (u, h) in urls.items()}
+        for fut in as_completed(futs):
+            resps[futs[fut]] = fut.result()
+
+    rb = resps.get("basic")
+    if rb is not None:
+        try:
             bd = rb.json()
             info["종목명"] = str(bd.get("stockName") or "").strip()
             ex = bd.get("stockExchangeType") or {}
@@ -720,12 +1362,12 @@ def fetch_naver_all(code):
                     info["네이버상태배지"].append(val.get("text") or label)
                 elif val in (True, "Y", "1"):
                     info["네이버상태배지"].append(label)
-    except Exception:
-        pass
+        except Exception:
+            pass
 
-    try:
-        ri = session.get(f"https://m.stock.naver.com/api/stock/{code}/integration", headers=API_HEADERS, timeout=8)
-        if ri.status_code == 200:
+    ri = resps.get("integration")
+    if ri is not None:
+        try:
             idata = ri.json()
             if not info["종목명"]:
                 info["종목명"] = str(idata.get("stockName") or "").strip()
@@ -767,17 +1409,12 @@ def fetch_naver_all(code):
                     info["PBR"] = parse_number(v)
                 elif ck == "accumulatedTradingValue" or k == "거래대금":
                     info["전일거래대금_억원"] = round(parse_number(v) / 100.0, 1) if "백만" in v else parse_korean_amount_eok(v)
-    except Exception:
-        pass
+        except Exception:
+            pass
 
-    # 일봉 fchart XML -> 5일평균거래량, 거래대금, 10일이평선, 10일최대등락률
-    try:
-        rf = session.get(
-            f"https://fchart.stock.naver.com/sise.nhn?symbol={code}&timeframe=day&count=15&requestType=0",
-            headers=PC_HEADERS,
-            timeout=8,
-        )
-        if rf.status_code == 200 and "<item" in rf.text:
+    rf = resps.get("fchart")
+    if rf is not None and "<item" in rf.text:
+        try:
             root = ET.fromstring(rf.text)
             rows = []
             for it in root.findall(".//item"):
@@ -818,116 +1455,140 @@ def fetch_naver_all(code):
                     if pd.notna(max_chg):
                         info["최근10일최대등락률"] = round(max_chg, 2)
                 info["최근15일_1000원미만일수"] = int((ph["종가"] < 1000.0).sum())
-    except Exception:
-        pass
-
-    # PC 네이버증권 메인 HTML 보완 (CP949 명시 디코딩 + em#_market_sum 직접 추출)
-    try:
-        rp = session.get(f"https://finance.naver.com/item/main.naver?code={code}", headers=PC_HEADERS, timeout=8)
-        html_txt = decode_naver_html(rp)
-        soup = BeautifulSoup(html_txt, "html.parser")
-
-        if info["업종"] == "-":
-            sec_a = soup.select_one("h4.h_sub.sub_tit7 a")
-            if sec_a:
-                info["업종"] = sec_a.get_text(strip=True)
-        if pd.isna(info["PER"]):
-            per_em = soup.select_one("em#_per")
-            if per_em:
-                info["PER"] = parse_number(per_em.get_text())
-        if pd.isna(info["FWD_PER_12M"]):
-            cns_per = soup.select_one("em#_cns_per")
-            if cns_per:
-                info["FWD_PER_12M"] = parse_number(cns_per.get_text())
-        if not info["시장구분"]:
-            if soup.select_one("img.kosdaq"):
-                info["시장구분"] = "코스닥"
-            elif soup.select_one("img.kospi"):
-                info["시장구분"] = "코스피"
-
-        if pd.isna(info["전일종가"]):
-            exday = soup.select_one("table.no_info td.first span.blind")
-            if exday:
-                info["전일종가"] = parse_number(exday.get_text())
-
-        # 시가총액 ID 직접 추출 (em#_market_sum -> 억원 단위)
-        if pd.isna(info["현재시가총액_억원"]):
-            msum_em = soup.select_one("em#_market_sum")
-            if msum_em:
-                mval = parse_korean_amount_eok(msum_em.get_text(" ", strip=True))
-                if pd.notna(mval) and mval > 0:
-                    info["현재시가총액_억원"] = mval
-
-        aside = soup.select_one("div#tab_con1")
-        if aside:
-            for tr in aside.select("tr"):
-                th, td = tr.select_one("th"), tr.select_one("td")
-                if not th or not td:
-                    continue
-                lbl = re.sub(r"\s+", "", th.get_text(strip=True))
-                txt = td.get_text(" ", strip=True)
-                if "시가총액" in lbl and "순위" not in lbl and pd.isna(info["현재시가총액_억원"]):
-                    mval = parse_korean_amount_eok(txt)
-                    if pd.notna(mval) and mval > 0:
-                        info["현재시가총액_억원"] = mval
-                elif "상장주식수" in lbl and pd.isna(info["상장주식수"]):
-                    scnt = parse_number(txt)
-                    if pd.notna(scnt) and scnt > 0:
-                        info["상장주식수"] = scnt
-                elif "액면가" in lbl and pd.isna(info["액면가"]):
-                    m_par = re.search(r"([0-9,]+)\s*원", txt)
-                    if m_par:
-                        info["액면가"] = parse_number(m_par.group(1))
-
-        wc = soup.select_one("div.wrap_company")
-        if wc:
-            wc_txt = wc.get_text(" ", strip=True)
-            for kw in ("관리종목", "투자주의환기", "거래정지", "정리매매", "투자경고", "투자위험"):
-                if kw in wc_txt and kw not in info["네이버상태배지"]:
-                    info["네이버상태배지"].append(kw)
-    except Exception:
-        pass
-
-    # 보조 수집 1: 네이버 시세 상세(sise.naver)에서 상장주식수·시가총액·전일종가 보완
-    if pd.isna(info["상장주식수"]) or pd.isna(info["현재시가총액_억원"]) or pd.isna(info["전일종가"]):
-        try:
-            rs = session.get(f"https://finance.naver.com/item/sise.naver?code={code}", headers=PC_HEADERS, timeout=8)
-            s_soup = BeautifulSoup(decode_naver_html(rs), "html.parser")
-            if pd.isna(info["현재시가총액_억원"]):
-                ms = s_soup.select_one("#_sise_market_sum")
-                if ms:
-                    mval = parse_korean_amount_eok(ms.get_text(" ", strip=True))
-                    if pd.notna(mval) and mval > 0:
-                        info["현재시가총액_억원"] = mval
-            for tr in s_soup.select("table.type2 tr"):
-                cells = tr.find_all(["th", "td"])
-                for idx_c in range(0, len(cells) - 1, 2):
-                    lbl = re.sub(r"\s+", "", cells[idx_c].get_text(strip=True))
-                    val_txt = cells[idx_c + 1].get_text(" ", strip=True)
-                    if "상장주식수" in lbl and pd.isna(info["상장주식수"]):
-                        scnt = parse_number(val_txt)
-                        if pd.notna(scnt) and scnt > 0:
-                            info["상장주식수"] = scnt
-                    elif "전일가" in lbl and pd.isna(info["전일종가"]):
-                        pv = parse_number(val_txt)
-                        if pd.notna(pv) and pv > 0:
-                            info["전일종가"] = pv
-                    elif "시가총액" in lbl and "순위" not in lbl and pd.isna(info["현재시가총액_억원"]):
-                        mval = parse_korean_amount_eok(val_txt)
-                        if pd.notna(mval) and mval > 0:
-                            info["현재시가총액_억원"] = mval
         except Exception:
             pass
 
-    # 보조 수집 2: 네이버 실시간 polling API에서 전일종가(pcv)·현재가(nv) 보완
-    if pd.isna(info["전일종가"]) or pd.isna(info["현재가"]):
+    ra = resps.get("annual")
+    if ra is not None:
         try:
-            rpol = session.get(
-                f"https://polling.finance.naver.com/api/realtime?query=SERVICE_ITEM:{code}",
-                headers=PC_HEADERS,
-                timeout=6,
-            )
-            if rpol.status_code == 200:
+            info["annual_df"] = _parse_naver_fin_json(ra.json())
+        except Exception:
+            pass
+    rq = resps.get("quarter")
+    if rq is not None:
+        try:
+            info["quarter_df"] = _parse_naver_fin_json(rq.json())
+        except Exception:
+            pass
+
+    # Phase 2-A (조건부): 핵심 필드가 비어 있을 때만 PC main.naver HTML 보완 호출 (평소 0회 호출)
+    need_main_pc = (
+        info["업종"] == "-"
+        or pd.isna(info["상장주식수"])
+        or pd.isna(info["현재시가총액_억원"])
+        or pd.isna(info["전일종가"])
+        or not info["시장구분"]
+    )
+    rp = _get(f"https://finance.naver.com/item/main.naver?code={code}", PC_HEADERS) if need_main_pc else None
+    if rp is not None:
+        try:
+            html_txt = decode_naver_html(rp)
+            soup = make_soup(html_txt)
+
+            if info["업종"] == "-":
+                sec_a = soup.select_one("h4.h_sub.sub_tit7 a")
+                if sec_a:
+                    info["업종"] = sec_a.get_text(strip=True)
+            if pd.isna(info["PER"]):
+                per_em = soup.select_one("em#_per")
+                if per_em:
+                    info["PER"] = parse_number(per_em.get_text())
+            if pd.isna(info["FWD_PER_12M"]):
+                cns_per = soup.select_one("em#_cns_per")
+                if cns_per:
+                    info["FWD_PER_12M"] = parse_number(cns_per.get_text())
+            if not info["시장구분"]:
+                if soup.select_one("img.kosdaq"):
+                    info["시장구분"] = "코스닥"
+                elif soup.select_one("img.kospi"):
+                    info["시장구분"] = "코스피"
+
+            if pd.isna(info["전일종가"]):
+                exday = soup.select_one("table.no_info td.first span.blind")
+                if exday:
+                    info["전일종가"] = parse_number(exday.get_text())
+
+            if pd.isna(info["현재시가총액_억원"]):
+                msum_em = soup.select_one("em#_market_sum")
+                if msum_em:
+                    mval = parse_korean_amount_eok(msum_em.get_text(" ", strip=True))
+                    if pd.notna(mval) and mval > 0:
+                        info["현재시가총액_억원"] = mval
+
+            aside = soup.select_one("div#tab_con1")
+            if aside:
+                for tr in aside.select("tr"):
+                    th, td = tr.select_one("th"), tr.select_one("td")
+                    if not th or not td:
+                        continue
+                    lbl = re.sub(r"\s+", "", th.get_text(strip=True))
+                    txt = td.get_text(" ", strip=True)
+                    if "시가총액" in lbl and "순위" not in lbl and pd.isna(info["현재시가총액_억원"]):
+                        mval = parse_korean_amount_eok(txt)
+                        if pd.notna(mval) and mval > 0:
+                            info["현재시가총액_억원"] = mval
+                    elif "상장주식수" in lbl and pd.isna(info["상장주식수"]):
+                        scnt = parse_number(txt)
+                        if pd.notna(scnt) and scnt > 0:
+                            info["상장주식수"] = scnt
+                    elif "액면가" in lbl and pd.isna(info["액면가"]):
+                        m_par = re.search(r"([0-9,]+)\s*원", txt)
+                        if m_par:
+                            info["액면가"] = parse_number(m_par.group(1))
+
+            wc = soup.select_one("div.wrap_company")
+            if wc:
+                wc_txt = wc.get_text(" ", strip=True)
+                for kw in ("관리종목", "투자주의환기", "거래정지", "정리매매", "투자경고", "투자위험"):
+                    if kw in wc_txt and kw not in info["네이버상태배지"]:
+                        info["네이버상태배지"].append(kw)
+        except Exception:
+            pass
+
+    need_sise = pd.isna(info["상장주식수"]) or pd.isna(info["현재시가총액_억원"]) or pd.isna(info["전일종가"])
+    need_poll = pd.isna(info["전일종가"]) or pd.isna(info["현재가"])
+    if need_sise or need_poll:
+        fb_tasks = {}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            if need_sise:
+                fb_tasks[pool.submit(_get, f"https://finance.naver.com/item/sise.naver?code={code}", PC_HEADERS)] = "sise"
+            if need_poll:
+                fb_tasks[pool.submit(_get, f"https://polling.finance.naver.com/api/realtime?query=SERVICE_ITEM:{code}", PC_HEADERS, (2.5, 4.0))] = "poll"
+            fb_resps = {fb_tasks[f]: f.result() for f in as_completed(fb_tasks)}
+
+        rs = fb_resps.get("sise")
+        if rs is not None:
+            try:
+                s_soup = make_soup(decode_naver_html(rs))
+                if pd.isna(info["현재시가총액_억원"]):
+                    ms = s_soup.select_one("#_sise_market_sum")
+                    if ms:
+                        mval = parse_korean_amount_eok(ms.get_text(" ", strip=True))
+                        if pd.notna(mval) and mval > 0:
+                            info["현재시가총액_억원"] = mval
+                for tr in s_soup.select("table.type2 tr"):
+                    cells = tr.find_all(["th", "td"])
+                    for idx_c in range(0, len(cells) - 1, 2):
+                        lbl = re.sub(r"\s+", "", cells[idx_c].get_text(strip=True))
+                        val_txt = cells[idx_c + 1].get_text(" ", strip=True)
+                        if "상장주식수" in lbl and pd.isna(info["상장주식수"]):
+                            scnt = parse_number(val_txt)
+                            if pd.notna(scnt) and scnt > 0:
+                                info["상장주식수"] = scnt
+                        elif "전일가" in lbl and pd.isna(info["전일종가"]):
+                            pv = parse_number(val_txt)
+                            if pd.notna(pv) and pv > 0:
+                                info["전일종가"] = pv
+                        elif "시가총액" in lbl and "순위" not in lbl and pd.isna(info["현재시가총액_억원"]):
+                            mval = parse_korean_amount_eok(val_txt)
+                            if pd.notna(mval) and mval > 0:
+                                info["현재시가총액_억원"] = mval
+            except Exception:
+                pass
+
+        rpol = fb_resps.get("poll")
+        if rpol is not None:
+            try:
                 areas = (rpol.json().get("result") or {}).get("areas") or []
                 for area in areas:
                     for d_it in area.get("datas") or []:
@@ -935,41 +1596,27 @@ def fetch_naver_all(code):
                             info["전일종가"] = parse_number(d_it.get("pcv"))
                         if pd.isna(info["현재가"]) and d_it.get("nv"):
                             info["현재가"] = parse_number(d_it.get("nv"))
-        except Exception:
-            pass
+            except Exception:
+                pass
 
     compute_prev_market_cap(info)
     if pd.notna(info["5일평균거래량"]) and pd.notna(info["상장주식수"]) and info["상장주식수"] > 0:
         info["월환산거래회전율_pct"] = round(((info["5일평균거래량"] * 20.0) / info["상장주식수"]) * 100.0, 2)
-
-    def parse_naver_fin(endpoint):
-        try:
-            r = session.get(f"https://m.stock.naver.com/api/stock/{code}/finance/{endpoint}", headers=API_HEADERS, timeout=8)
-            if r.status_code != 200:
-                return pd.DataFrame()
-            fi = r.json().get("financeInfo") or {}
-            tr_list = fi.get("trTitleList") or []
-            row_list = fi.get("rowList") or []
-            if not tr_list or not row_list:
-                return pd.DataFrame()
-            col_keys = [c.get("key") for c in tr_list]
-            col_titles = [str(c.get("title", "")).strip() for c in tr_list]
-            records = {}
-            for row in row_list:
-                metric = str(row.get("title", "")).strip()
-                cmap = row.get("columns") or {}
-                records[metric] = [parse_number((cmap.get(k) or {}).get("value")) for k in col_keys]
-            return pd.DataFrame(records, index=col_titles).T
-        except Exception:
-            return pd.DataFrame()
-
-    info["annual_df"] = parse_naver_fin("annual")
-    info["quarter_df"] = parse_naver_fin("quarter")
     return info
 
 
+def fetch_naver_all(code):
+    cache_key = ("naver_all", str(code))
+    hit, val = ttl_cache_get(cache_key, ttl_sec=300)
+    if hit:
+        return val
+    res = _fetch_naver_all_raw(code)
+    ttl_cache_set(cache_key, res)
+    return res
+
+
 # ==============================================================================
-# 3. Open DART 실시간 파싱 (5년 정밀재무 + 2개년 감사의견 연속성 + 분할/관리/환기/상폐 + CB + 벌점/소송)
+# 3. Open DART 실시간 병렬 파싱 (멀티스레드 호출 + 조건부 OFS/페이지/주식총수 조회)
 # ==============================================================================
 DART_FATAL_STATUS_CODES = {
     "010": "등록되지 않은 Open DART 인증키입니다.",
@@ -984,29 +1631,46 @@ DART_FATAL_STATUS_CODES = {
 }
 
 
-def dart_get_json(session, url, params, status_tracker=None):
+def dart_get_json(session, url, params, status_tracker=None, lock=None):
     for attempt in range(2):
         try:
-            r = session.get(url, params=params, timeout=10)
+            r = session.get(url, params=params, timeout=(4.0, 7.0))
             if r.status_code != 200:
                 if status_tracker is not None:
-                    status_tracker["http_errors"].append(f"HTTP {r.status_code}")
+                    if lock:
+                        with lock:
+                            status_tracker["http_errors"].append(f"HTTP {r.status_code}")
+                    else:
+                        status_tracker["http_errors"].append(f"HTTP {r.status_code}")
                 return None
             data = r.json()
             st_cd = str(data.get("status", "")).strip()
             if st_cd == "020" and attempt == 0:
-                time.sleep(2.0)
+                time.sleep(1.5)
                 continue
             if status_tracker is not None:
                 if st_cd in ("000", "013"):
-                    status_tracker["ok_calls"] += 1
+                    if lock:
+                        with lock:
+                            status_tracker["ok_calls"] += 1
+                    else:
+                        status_tracker["ok_calls"] += 1
                 elif st_cd in DART_FATAL_STATUS_CODES:
                     msg = str(data.get("message") or DART_FATAL_STATUS_CODES[st_cd]).strip()
-                    status_tracker["fatal_errors"].append(f"[{st_cd}] {msg}")
+                    err_s = sanitize_error_msg(f"[{st_cd}] {msg}")
+                    if lock:
+                        with lock:
+                            status_tracker["fatal_errors"].append(err_s)
+                    else:
+                        status_tracker["fatal_errors"].append(err_s)
             return data
         except Exception as e:
             if status_tracker is not None:
-                status_tracker["http_errors"].append(type(e).__name__)
+                if lock:
+                    with lock:
+                        status_tracker["http_errors"].append(type(e).__name__)
+                else:
+                    status_tracker["http_errors"].append(type(e).__name__)
             return None
     return None
 
@@ -1043,7 +1707,7 @@ def fetch_dart_doc_penalty_points(session, api_key, rcept_no):
         r = session.get(
             "https://opendart.fss.or.kr/api/document.xml",
             params={"crtfc_key": api_key.strip(), "rcept_no": str(rcept_no).strip()},
-            timeout=10,
+            timeout=(4.0, 8.0),
         )
         if r.status_code != 200 or not r.content.startswith(b"PK"):
             return np.nan
@@ -1067,27 +1731,221 @@ def fetch_dart_doc_penalty_points(session, api_key, rcept_no):
     return np.nan
 
 
-@st.cache_data(ttl=600, show_spinner=False)
-def fetch_dart_all(code, corp_code, api_key, corp_err_msg=""):
-    session = requests.Session()
+def _parse_dart_annual_rows(rows):
+    """fnlttSinglAcntAll.json 폴백용 단기(thstrm_amount) 정밀 파서"""
+    rec = {
+        "매출액": np.nan, "영업이익": np.nan, "법인세차감전손익": np.nan, "당기순이익": np.nan,
+        "자산총계": np.nan, "부채총계": np.nan, "자본총계": np.nan, "자본금": np.nan,
+    }
+    for it in rows:
+        sj = str(it.get("sj_div", "")).upper()
+        aid = str(it.get("account_id", "")).strip()
+        anm = re.sub(r"\s+", "", str(it.get("account_nm", "")))
+        amt = parse_number(it.get("thstrm_amount"))
+        if pd.isna(amt):
+            continue
+        amt_eok = round(amt / 1e8, 1)
+
+        if sj in ("IS", "CIS"):
+            if pd.isna(rec["매출액"]) and (
+                aid in ("ifrs-full_Revenue", "ifrs_Revenue") or anm in ("매출액", "수익(매출액)", "영업수익")
+            ):
+                rec["매출액"] = amt_eok
+            elif pd.isna(rec["영업이익"]) and (
+                aid in ("dart_OperatingIncomeLoss",) or anm in ("영업이익", "영업이익(손실)", "영업손익")
+            ):
+                rec["영업이익"] = amt_eok
+            elif pd.isna(rec["법인세차감전손익"]) and (
+                aid in ("ifrs-full_ProfitLossBeforeTax", "ifrs_ProfitLossBeforeTax")
+                or "법인세비용차감전" in anm or "법인세차감전" in anm
+            ):
+                rec["법인세차감전손익"] = amt_eok
+            elif pd.isna(rec["당기순이익"]) and (
+                aid in ("ifrs-full_ProfitLoss", "ifrs_ProfitLoss")
+                or anm in ("당기순이익", "당기순이익(손실)", "연결당기순이익")
+            ):
+                rec["당기순이익"] = amt_eok
+        elif sj == "BS":
+            if pd.isna(rec["자산총계"]) and (aid in ("ifrs-full_Assets", "ifrs_Assets") or anm == "자산총계"):
+                rec["자산총계"] = amt_eok
+            elif pd.isna(rec["부채총계"]) and (aid in ("ifrs-full_Liabilities", "ifrs_Liabilities") or anm == "부채총계"):
+                rec["부채총계"] = amt_eok
+            elif pd.isna(rec["자본총계"]) and (aid in ("ifrs-full_Equity", "ifrs_Equity") or anm == "자본총계"):
+                rec["자본총계"] = amt_eok
+            elif pd.isna(rec["자본금"]) and (
+                aid in ("ifrs-full_IssuedCapital", "ifrs_IssuedCapital") or anm in ("자본금", "납입자본금")
+            ):
+                rec["자본금"] = amt_eok
+
+    return _finalize_fin_record(rec)
+
+
+def _finalize_fin_record(rec):
+    rec["부채비율(%)"] = (
+        round((rec["부채총계"] / rec["자본총계"]) * 100.0, 1)
+        if pd.notna(rec["부채총계"]) and pd.notna(rec["자본총계"]) and rec["자본총계"] > 0
+        else np.nan
+    )
+    if pd.notna(rec["자본금"]) and rec["자본금"] > 0 and pd.notna(rec["자본총계"]):
+        if rec["자본총계"] <= 0:
+            rec["자본잠식률(%)"] = 100.0
+        elif rec["자본총계"] < rec["자본금"]:
+            rec["자본잠식률(%)"] = round(((rec["자본금"] - rec["자본총계"]) / rec["자본금"]) * 100.0, 1)
+        else:
+            rec["자본잠식률(%)"] = 0.0
+    else:
+        rec["자본잠식률(%)"] = np.nan
+    return rec
+
+
+def _extract_multi_year_from_singl_acnt(rows, base_yr):
+    """
+    경량 fnlttSinglAcnt.json 응답 1건에서 (CFS 우선 / OFS 폴백)으로
+    당기(base_yr), 전기(base_yr-1), 전전기(base_yr-2) 3개년 재무를 한 번에 추출
+    """
+    by_fs = {"CFS": [], "OFS": []}
+    for it in rows:
+        fsd = str(it.get("fs_div", "")).upper().strip()
+        if fsd in by_fs:
+            by_fs[fsd].append(it)
+
+    extracted = {}
+    amt_fields = [
+        (0, "thstrm_amount"),
+        (1, "frmtrm_amount"),
+        (2, "bfefrmtrm_amount"),
+    ]
+
+    for offset, field_nm in amt_fields:
+        yr = base_yr - offset
+        for fsd in ("CFS", "OFS"):
+            fs_rows = by_fs[fsd]
+            if not fs_rows:
+                continue
+            rec = {
+                "매출액": np.nan, "영업이익": np.nan, "법인세차감전손익": np.nan, "당기순이익": np.nan,
+                "자산총계": np.nan, "부채총계": np.nan, "자본총계": np.nan, "자본금": np.nan,
+            }
+            for it in fs_rows:
+                sj = str(it.get("sj_div", "")).upper()
+                anm = re.sub(r"\s+", "", str(it.get("account_nm", "")))
+                amt = parse_number(it.get(field_nm))
+                if pd.isna(amt):
+                    continue
+                amt_eok = round(amt / 1e8, 1)
+                if sj in ("IS", "CIS"):
+                    if pd.isna(rec["매출액"]) and anm in ("매출액", "수익(매출액)", "영업수익"):
+                        rec["매출액"] = amt_eok
+                    elif pd.isna(rec["영업이익"]) and anm in ("영업이익", "영업이익(손실)", "영업손익"):
+                        rec["영업이익"] = amt_eok
+                    elif pd.isna(rec["법인세차감전손익"]) and ("법인세차감전" in anm or "법인세비용차감전" in anm):
+                        rec["법인세차감전손익"] = amt_eok
+                    elif pd.isna(rec["당기순이익"]) and anm in ("당기순이익", "당기순이익(손실)", "연결당기순이익"):
+                        rec["당기순이익"] = amt_eok
+                elif sj == "BS":
+                    if pd.isna(rec["자산총계"]) and anm == "자산총계":
+                        rec["자산총계"] = amt_eok
+                    elif pd.isna(rec["부채총계"]) and anm == "부채총계":
+                        rec["부채총계"] = amt_eok
+                    elif pd.isna(rec["자본총계"]) and anm == "자본총계":
+                        rec["자본총계"] = amt_eok
+                    elif pd.isna(rec["자본금"]) and anm in ("자본금", "납입자본금"):
+                        rec["자본금"] = amt_eok
+
+            if pd.notna(rec["자본총계"]) or pd.notna(rec["매출액"]) or pd.notna(rec["영업이익"]):
+                extracted[yr] = (fsd, _finalize_fin_record(rec))
+                break
+
+    return extracted
+
+
+def _parse_dart_hy_rows(rows):
+    hy_eq, hy_cap = np.nan, np.nan
+    for it in rows:
+        if str(it.get("sj_div", "")).upper() != "BS":
+            continue
+        aid = str(it.get("account_id", "")).strip()
+        anm = re.sub(r"\s+", "", str(it.get("account_nm", "")))
+        amt = parse_number(it.get("thstrm_amount"))
+        if pd.isna(amt):
+            continue
+        if pd.isna(hy_eq) and (aid in ("ifrs-full_Equity", "ifrs_Equity") or anm == "자본총계"):
+            hy_eq = round(amt / 1e8, 1)
+        elif pd.isna(hy_cap) and (aid in ("ifrs-full_IssuedCapital", "ifrs_IssuedCapital") or anm in ("자본금", "납입자본금")):
+            hy_cap = round(amt / 1e8, 1)
+    return hy_eq, hy_cap
+
+
+def _extract_hy_from_singl_acnt(rows):
+    """경량 fnlttSinglAcnt.json 반기보고서 응답에서 CFS 우선 / OFS 폴백으로 반기 자본총계·자본금 추출"""
+    for fsd in ("CFS", "OFS"):
+        sub = [it for it in rows if str(it.get("fs_div", "")).upper().strip() == fsd]
+        if not sub:
+            continue
+        eq_v, cap_v = _parse_dart_hy_rows(sub)
+        if pd.notna(eq_v):
+            return fsd, eq_v, cap_v
+    return None, np.nan, np.nan
+
+
+def fetch_dart_shares_fallback(code, corp_code, api_key):
+    """네이버 상장주식수가 누락된 예외 종목에서만 호출하는 DART 발행주식총수 보완 함수"""
+    if not corp_code or not api_key:
+        return np.nan
+    cache_key = ("dart_shares", str(code), str(corp_code))
+    hit, cached = ttl_cache_get(cache_key, ttl_sec=600)
+    if hit:
+        return cached
+    session = get_http_sessions()["dart"]
+    key_s = api_key.strip()
+    cur_yr = datetime.datetime.now().year
+    is_pref_code = bool(re.search(r"[5789KLM]$", str(code).upper()))
+    target_se = "우선주" if is_pref_code else "보통주"
+    result_sh = np.nan
+
+    for yr in (cur_yr, cur_yr - 1):
+        for rpt_cd in ("11014", "11012", "11013", "11011"):
+            st_data = dart_get_json(
+                session,
+                "https://opendart.fss.or.kr/api/stockTotqySttus.json",
+                {"crtfc_key": key_s, "corp_code": corp_code, "bsns_year": str(yr), "reprt_code": rpt_cd},
+            )
+            if st_data and str(st_data.get("status", "")) == "000" and st_data.get("list"):
+                for row_s in st_data["list"]:
+                    if target_se in str(row_s.get("se", "")).strip():
+                        sh_cnt = parse_number(row_s.get("istc_totqy"))
+                        if pd.notna(sh_cnt) and sh_cnt > 0:
+                            result_sh = sh_cnt
+                            break
+                if pd.notna(result_sh):
+                    break
+        if pd.notna(result_sh):
+            break
+
+    ttl_cache_set(cache_key, result_sh)
+    return result_sh
+
+
+def _fetch_dart_all_raw(code, corp_code, api_key, corp_err_msg=""):
+    session = get_http_sessions()["dart"]
     out = {
         "dart_ok": False,
         "dart_error_reason": "",
         "fin_5y_df": pd.DataFrame(),
-        "감사의견_이력": [],            # [(연도, 의견, 비적정여부), ...]
+        "감사의견_이력": [],
         "감사의견": "확인불가",
         "감사의견_비적정": False,
-        "감사의견_2연속미달": False,     # 2025.07 제도개선: 2회 연속 미달 즉시상폐
-        "감사의견_해소후실질심사주의": False,  # 전년도 미달 -> 올해 적정 해소 시 실질심사 사유
+        "감사의견_2연속미달": False,
+        "감사의견_해소후실질심사주의": False,
         "관리종목여부": "정상",
         "관리종목해제일": "",
         "투자환기여부": "정상",
         "상장폐지위험": "정상",
-        "분할재상장이력": [],           # 2025.07 제도개선: 분할재상장 존속법인 심사
+        "분할재상장이력": [],
         "반기_자본총계_억원": np.nan,
         "반기_자본금_억원": np.nan,
         "반기_자본잠식률": np.nan,
-        "반기_완전자본잠식": False,      # 2026.06 시행: 반기 기준 완전자본잠식 요건
+        "반기_완전자본잠식": False,
         "반기_기준시점": "",
         "정기보고서미제출_공시": [],
         "회계위반_공시": [],
@@ -1108,11 +1966,12 @@ def fetch_dart_all(code, corp_code, api_key, corp_err_msg=""):
         "위험공시전체": [],
     }
 
-    if not api_key or len(str(api_key).strip()) < 20:
+    key_s = str(api_key or "").strip()
+    if not key_s or len(key_s) < 20:
         out["dart_error_reason"] = "Open DART 인증키(40자리)가 입력되지 않았거나 유효하지 않습니다."
         return out
     if corp_err_msg:
-        out["dart_error_reason"] = corp_err_msg
+        out["dart_error_reason"] = sanitize_error_msg(corp_err_msg)
         return out
     if not corp_code:
         out["dart_error_reason"] = (
@@ -1122,164 +1981,159 @@ def fetch_dart_all(code, corp_code, api_key, corp_err_msg=""):
         return out
 
     tracker = {"ok_calls": 0, "fatal_errors": [], "http_errors": []}
+    t_lock = threading.Lock()
     today = datetime.datetime.now()
     end_de = today.strftime("%Y%m%d")
     bgn_1y = (today - datetime.timedelta(days=365)).strftime("%Y%m%d")
     bgn_2y = (today - datetime.timedelta(days=730)).strftime("%Y%m%d")
     bgn_3y = (today - datetime.timedelta(days=1095)).strftime("%Y%m%d")
-
-    # 1) 최근 5개년 사업보고서 전체 재무제표 (fnlttSinglAcntAll.json)
     cur_yr = today.year
-    years_to_try = [cur_yr - 1, cur_yr - 2, cur_yr - 3, cur_yr - 4, cur_yr - 5]
-    yearly_fin = {}
+    cur_mo = today.month
 
-    for yr in years_to_try:
-        found_yr = None
-        for fs_div in ("CFS", "OFS"):
-            data = dart_get_json(
-                session,
-                "https://opendart.fss.or.kr/api/fnlttSinglAcntAll.json",
-                {
-                    "crtfc_key": api_key.strip(),
-                    "corp_code": corp_code,
-                    "bsns_year": str(yr),
-                    "reprt_code": "11011",
-                    "fs_div": fs_div,
-                }, status_tracker=tracker)
-            if data and str(data.get("status", "")) == "000" and data.get("list"):
-                found_yr = (fs_div, data["list"])
+    # 스마트 연도 선택: 경량 fnlttSinglAcnt.json 1회로 3개년 + CFS/OFS 동시 확보
+    fin_req_years = [cur_yr - 1, cur_yr - 4] if cur_mo >= 5 else [cur_yr - 1, cur_yr - 2, cur_yr - 4]
+    hy_req_years = [cur_yr] if cur_mo >= 9 else ([cur_yr - 1] if cur_mo <= 7 else [cur_yr, cur_yr - 1])
+    audit_req_years = [cur_yr - 1, cur_yr - 2] if cur_mo >= 5 else [cur_yr - 1, cur_yr - 2, cur_yr - 3]
+
+    # Phase 1: 총 7~9건 경량 API를 max_workers=10으로 단일 왕복 동시 완료!
+    phase1_res = {}
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        futs = {}
+        for yr in fin_req_years:
+            futs[pool.submit(
+                dart_get_json, session, "https://opendart.fss.or.kr/api/fnlttSinglAcnt.json",
+                {"crtfc_key": key_s, "corp_code": corp_code, "bsns_year": str(yr), "reprt_code": "11011"},
+                tracker, t_lock
+            )] = ("singl_ann", yr)
+        for hy_yr in hy_req_years:
+            futs[pool.submit(
+                dart_get_json, session, "https://opendart.fss.or.kr/api/fnlttSinglAcnt.json",
+                {"crtfc_key": key_s, "corp_code": corp_code, "bsns_year": str(hy_yr), "reprt_code": "11012"},
+                tracker, t_lock
+            )] = ("singl_hy", hy_yr)
+        for yr in audit_req_years:
+            futs[pool.submit(
+                dart_get_json, session, "https://opendart.fss.or.kr/api/accnutAdtorNmNdAdtOpinion.json",
+                {"crtfc_key": key_s, "corp_code": corp_code, "bsns_year": str(yr), "reprt_code": "11011"},
+                tracker, t_lock
+            )] = ("audit", yr)
+        futs[pool.submit(
+            dart_get_json, session, "https://opendart.fss.or.kr/api/list.json",
+            {"crtfc_key": key_s, "corp_code": corp_code, "bgn_de": bgn_2y, "end_de": end_de, "page_no": 1, "page_count": 100},
+            tracker, t_lock
+        )] = ("list", 1)
+        futs[pool.submit(
+            dart_get_json, session, "https://opendart.fss.or.kr/api/cvbdIsDecsn.json",
+            {"crtfc_key": key_s, "corp_code": corp_code, "bgn_de": bgn_3y, "end_de": end_de},
+            tracker, t_lock
+        )] = ("cb", 0)
+
+        for fut in as_completed(futs):
+            phase1_res[futs[fut]] = fut.result()
+
+    if tracker["fatal_errors"]:
+        out["dart_ok"] = False
+        out["dart_error_reason"] = "Open DART API 오류가 발생했습니다: " + tracker["fatal_errors"][0]
+        return out
+
+    merged_by_yr = {}
+    for req_yr in sorted(fin_req_years):
+        d_ann = phase1_res.get(("singl_ann", req_yr))
+        if d_ann and str(d_ann.get("status", "")) == "000" and d_ann.get("list"):
+            extracted = _extract_multi_year_from_singl_acnt(d_ann["list"], req_yr)
+            for yr_k, val_pair in extracted.items():
+                merged_by_yr[yr_k] = val_pair
+
+    hy_best = None
+    for hy_yr in sorted(hy_req_years, reverse=True):
+        hd = phase1_res.get(("singl_hy", hy_yr))
+        if hd and str(hd.get("status", "")) == "000" and hd.get("list"):
+            fsd, eq_v, cap_v = _extract_hy_from_singl_acnt(hd["list"])
+            if fsd and pd.notna(eq_v):
+                hy_best = (hy_yr, fsd, eq_v, cap_v)
                 break
 
-        if not found_yr:
-            continue
+    list_p1 = phase1_res.get(("list", 1))
+    extra_pages = []
+    if list_p1 and str(list_p1.get("status", "")) == "000":
+        total_page = min(int(list_p1.get("total_page", 1)), 4)
+        if total_page > 1:
+            extra_pages = list(range(2, total_page + 1))
 
-        fs_div, rows = found_yr
-        rec = {
-            "매출액": np.nan, "영업이익": np.nan, "법인세차감전손익": np.nan, "당기순이익": np.nan,
-            "자산총계": np.nan, "부채총계": np.nan, "자본총계": np.nan, "자본금": np.nan,
-        }
+    need_fin_all_fb = (not merged_by_yr)
+    if merged_by_yr:
+        latest_k = max(merged_by_yr.keys())
+        latest_rec = merged_by_yr[latest_k][1]
+        if pd.isna(latest_rec.get("자본총계")) and pd.isna(latest_rec.get("매출액")):
+            need_fin_all_fb = True
 
-        for it in rows:
-            sj = str(it.get("sj_div", "")).upper()
-            aid = str(it.get("account_id", "")).strip()
-            anm = re.sub(r"\s+", "", str(it.get("account_nm", "")))
-            amt = parse_number(it.get("thstrm_amount"))
-            if pd.isna(amt):
-                continue
-            amt_eok = round(amt / 1e8, 1)
+    phase2_res = {}
+    if extra_pages or need_fin_all_fb or (hy_best is None and cur_mo >= 9):
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futs2 = {}
+            for pno in extra_pages:
+                futs2[pool.submit(
+                    dart_get_json, session, "https://opendart.fss.or.kr/api/list.json",
+                    {"crtfc_key": key_s, "corp_code": corp_code, "bgn_de": bgn_2y, "end_de": end_de, "page_no": pno, "page_count": 100},
+                    tracker, t_lock
+                )] = ("list", pno)
+            if need_fin_all_fb:
+                for yr in (cur_yr - 1, cur_yr - 2):
+                    for fsd in ("CFS", "OFS"):
+                        futs2[pool.submit(
+                            dart_get_json, session, "https://opendart.fss.or.kr/api/fnlttSinglAcntAll.json",
+                            {"crtfc_key": key_s, "corp_code": corp_code, "bsns_year": str(yr), "reprt_code": "11011", "fs_div": fsd},
+                            tracker, t_lock
+                        )] = ("fin_all_fb", yr, fsd)
+            if hy_best is None and cur_mo >= 9:
+                futs2[pool.submit(
+                    dart_get_json, session, "https://opendart.fss.or.kr/api/fnlttSinglAcnt.json",
+                    {"crtfc_key": key_s, "corp_code": corp_code, "bsns_year": str(cur_yr - 1), "reprt_code": "11012"},
+                    tracker, t_lock
+                )] = ("hy_prev_fb", cur_yr - 1)
+            for fut in as_completed(futs2):
+                phase2_res[futs2[fut]] = fut.result()
 
-            if sj in ("IS", "CIS"):
-                if pd.isna(rec["매출액"]) and (
-                    aid in ("ifrs-full_Revenue", "ifrs_Revenue") or anm in ("매출액", "수익(매출액)", "영업수익")
-                ):
-                    rec["매출액"] = amt_eok
-                elif pd.isna(rec["영업이익"]) and (
-                    aid in ("dart_OperatingIncomeLoss",) or anm in ("영업이익", "영업이익(손실)", "영업손익")
-                ):
-                    rec["영업이익"] = amt_eok
-                elif pd.isna(rec["법인세차감전손익"]) and (
-                    aid in ("ifrs-full_ProfitLossBeforeTax", "ifrs_ProfitLossBeforeTax")
-                    or "법인세비용차감전" in anm or "법인세차감전" in anm
-                ):
-                    rec["법인세차감전손익"] = amt_eok
-                elif pd.isna(rec["당기순이익"]) and (
-                    aid in ("ifrs-full_ProfitLoss", "ifrs_ProfitLoss")
-                    or anm in ("당기순이익", "당기순이익(손실)", "연결당기순이익")
-                ):
-                    rec["당기순이익"] = amt_eok
-            elif sj == "BS":
-                if pd.isna(rec["자산총계"]) and (aid in ("ifrs-full_Assets", "ifrs_Assets") or anm == "자산총계"):
-                    rec["자산총계"] = amt_eok
-                elif pd.isna(rec["부채총계"]) and (aid in ("ifrs-full_Liabilities", "ifrs_Liabilities") or anm == "부채총계"):
-                    rec["부채총계"] = amt_eok
-                elif pd.isna(rec["자본총계"]) and (aid in ("ifrs-full_Equity", "ifrs_Equity") or anm == "자본총계"):
-                    rec["자본총계"] = amt_eok
-                elif pd.isna(rec["자본금"]) and (
-                    aid in ("ifrs-full_IssuedCapital", "ifrs_IssuedCapital") or anm in ("자본금", "납입자본금")
-                ):
-                    rec["자본금"] = amt_eok
-
-        rec["부채비율(%)"] = (
-            round((rec["부채총계"] / rec["자본총계"]) * 100.0, 1)
-            if pd.notna(rec["부채총계"]) and pd.notna(rec["자본총계"]) and rec["자본총계"] > 0
-            else np.nan
-        )
-
-        if pd.notna(rec["자본금"]) and rec["자본금"] > 0 and pd.notna(rec["자본총계"]):
-            if rec["자본총계"] <= 0:
-                rec["자본잠식률(%)"] = 100.0
-            elif rec["자본총계"] < rec["자본금"]:
-                rec["자본잠식률(%)"] = round(((rec["자본금"] - rec["자본총계"]) / rec["자본금"]) * 100.0, 1)
-            else:
-                rec["자본잠식률(%)"] = 0.0
-        else:
-            rec["자본잠식률(%)"] = np.nan
-
-        yearly_fin[f"{yr}.12({fs_div})"] = rec
-
-    if yearly_fin:
-        cols_sorted = sorted(yearly_fin.keys())
-        out["fin_5y_df"] = pd.DataFrame({c: yearly_fin[c] for c in cols_sorted})
-
-    # 1-2) 반기보고서(11012) 자본총계·자본금 조회 -> 2026.06 시행 '반기 기준 완전자본잠식' 점검
-    for hy_yr in (cur_yr, cur_yr - 1):
-        hy_found = False
-        for fs_div in ("CFS", "OFS"):
-            hy_data = dart_get_json(
-                session,
-                "https://opendart.fss.or.kr/api/fnlttSinglAcntAll.json",
-                {
-                    "crtfc_key": api_key.strip(),
-                    "corp_code": corp_code,
-                    "bsns_year": str(hy_yr),
-                    "reprt_code": "11012",
-                    "fs_div": fs_div,
-                }, status_tracker=tracker)
-            if hy_data and str(hy_data.get("status", "")) == "000" and hy_data.get("list"):
-                hy_eq, hy_cap = np.nan, np.nan
-                for it in hy_data["list"]:
-                    if str(it.get("sj_div", "")).upper() != "BS":
-                        continue
-                    aid = str(it.get("account_id", "")).strip()
-                    anm = re.sub(r"\s+", "", str(it.get("account_nm", "")))
-                    amt = parse_number(it.get("thstrm_amount"))
-                    if pd.isna(amt):
-                        continue
-                    if pd.isna(hy_eq) and (aid in ("ifrs-full_Equity", "ifrs_Equity") or anm == "자본총계"):
-                        hy_eq = round(amt / 1e8, 1)
-                    elif pd.isna(hy_cap) and (aid in ("ifrs-full_IssuedCapital", "ifrs_IssuedCapital") or anm in ("자본금", "납입자본금")):
-                        hy_cap = round(amt / 1e8, 1)
-                if pd.notna(hy_eq):
-                    out["반기_자본총계_억원"] = hy_eq
-                    out["반기_자본금_억원"] = hy_cap
-                    out["반기_기준시점"] = f"{hy_yr}.06({fs_div})"
-                    if pd.notna(hy_cap) and hy_cap > 0:
-                        if hy_eq <= 0:
-                            out["반기_자본잠식률"] = 100.0
-                            out["반기_완전자본잠식"] = True
-                        elif hy_eq < hy_cap:
-                            out["반기_자본잠식률"] = round(((hy_cap - hy_eq) / hy_cap) * 100.0, 1)
-                        else:
-                            out["반기_자본잠식률"] = 0.0
-                    elif hy_eq <= 0:
-                        out["반기_자본잠식률"] = 100.0
-                        out["반기_완전자본잠식"] = True
-                    hy_found = True
+    if need_fin_all_fb:
+        for yr in (cur_yr - 2, cur_yr - 1):
+            for fsd in ("CFS", "OFS"):
+                d_fb = phase2_res.get(("fin_all_fb", yr, fsd))
+                if d_fb and str(d_fb.get("status", "")) == "000" and d_fb.get("list"):
+                    merged_by_yr[yr] = (fsd, _parse_dart_annual_rows(d_fb["list"]))
                     break
-        if hy_found:
-            break
 
-    # 2) 최근 2개 사업연도 감사의견 연속성 점검 (2025.07 강화 요건: 2회 연속 미달 즉시 상폐 / 해소 시 실질심사)
-    for yr in (cur_yr - 1, cur_yr - 2, cur_yr - 3):
-        op_data = dart_get_json(
-            session,
-            "https://opendart.fss.or.kr/api/accnutAdtorNmNdAdtOpinion.json",
-            {
-                "crtfc_key": api_key.strip(),
-                "corp_code": corp_code,
-                "bsns_year": str(yr),
-                "reprt_code": "11011",
-            }, status_tracker=tracker)
+    if hy_best is None and ("hy_prev_fb", cur_yr - 1) in phase2_res:
+        hd2 = phase2_res.get(("hy_prev_fb", cur_yr - 1))
+        if hd2 and str(hd2.get("status", "")) == "000" and hd2.get("list"):
+            fsd, eq_v, cap_v = _extract_hy_from_singl_acnt(hd2["list"])
+            if fsd and pd.notna(eq_v):
+                hy_best = (cur_yr - 1, fsd, eq_v, cap_v)
+
+    if merged_by_yr:
+        keep_yrs = sorted(merged_by_yr.keys())[-5:]
+        out["fin_5y_df"] = pd.DataFrame({
+            f"{yr}.12({merged_by_yr[yr][0]})": merged_by_yr[yr][1] for yr in keep_yrs
+        })
+
+    if hy_best is not None:
+        hy_yr, fs_div, hy_eq, hy_cap = hy_best
+        out["반기_자본총계_억원"] = hy_eq
+        out["반기_자본금_억원"] = hy_cap
+        out["반기_기준시점"] = f"{hy_yr}.06({fs_div})"
+        if pd.notna(hy_cap) and hy_cap > 0:
+            if hy_eq <= 0:
+                out["반기_자본잠식률"] = 100.0
+                out["반기_완전자본잠식"] = True
+            elif hy_eq < hy_cap:
+                out["반기_자본잠식률"] = round(((hy_cap - hy_eq) / hy_cap) * 100.0, 1)
+            else:
+                out["반기_자본잠식률"] = 0.0
+        elif hy_eq <= 0:
+            out["반기_자본잠식률"] = 100.0
+            out["반기_완전자본잠식"] = True
+
+    for yr in audit_req_years:
+        op_data = phase1_res.get(("audit", yr))
         if op_data and str(op_data.get("status", "")) == "000" and op_data.get("list"):
             raw_op = str(op_data["list"][0].get("adt_opinion", "")).strip()
             if raw_op:
@@ -1287,7 +2141,6 @@ def fetch_dart_all(code, corp_code, api_key, corp_err_msg=""):
                 out["감사의견_이력"].append((yr, raw_op, is_bad))
                 if len(out["감사의견_이력"]) >= 2:
                     break
-
     if out["감사의견_이력"]:
         yr0, op0, bad0 = out["감사의견_이력"][0]
         out["감사의견"] = f"{op0} ({yr0}결산)"
@@ -1301,32 +2154,20 @@ def fetch_dart_all(code, corp_code, api_key, corp_err_msg=""):
                 out["감사의견_해소후실질심사주의"] = True
                 out["감사의견"] = f"{op0}({yr0}) ← {op1}({yr1}) [해소·실질심사주의]"
 
-    # 3) 최근 2년 전체 공시 검색 (list.json)
     all_discs = []
-    page_no, total_page = 1, 1
-    while page_no <= total_page and page_no <= 4:
-        ldata = dart_get_json(
-            session,
-            "https://opendart.fss.or.kr/api/list.json",
-            {
-                "crtfc_key": api_key.strip(),
-                "corp_code": corp_code,
-                "bgn_de": bgn_2y,
-                "end_de": end_de,
-                "page_no": page_no,
-                "page_count": 100,
-            }, status_tracker=tracker)
-        if not ldata or str(ldata.get("status", "")) != "000":
-            break
-        total_page = int(ldata.get("total_page", 1))
-        all_discs.extend(ldata.get("list", []))
-        page_no += 1
+    if list_p1 and str(list_p1.get("status", "")) == "000":
+        all_discs.extend(list_p1.get("list", []))
+    for pno in extra_pages:
+        lp = phase2_res.get(("list", pno))
+        if lp and str(lp.get("status", "")) == "000":
+            all_discs.extend(lp.get("list", []))
 
     mgmt_desig_dt, mgmt_release_dt = "", ""
     hwan_desig_dt, hwan_release_dt = "", ""
     delist_hits = []
     owner_change_dates = set()
     embezzle_latest_dt = ""
+    penalty_doc_targets = []
 
     for item in all_discs:
         rnm = str(item.get("report_nm", "")).strip()
@@ -1366,7 +2207,6 @@ def fetch_dart_all(code, corp_code, api_key, corp_err_msg=""):
             delist_hits.append(f"[{rdt}] {rnm}")
             out["위험공시전체"].append({"구분": "상장폐지/실질심사", "접수일": rdt, "보고서명": rnm, "링크": link})
 
-        # 분할재상장(인적분할) 이력 체크
         if any(k in clean_rnm for k in ("회사분할결정", "분할재상장", "인적분할")):
             out["분할재상장이력"].append({"접수일": rdt, "보고서명": rnm, "링크": link})
 
@@ -1382,17 +2222,13 @@ def fetch_dart_all(code, corp_code, api_key, corp_err_msg=""):
                 out["벌점지정건수_2년"] += 1
                 pt_m = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*점", rnm)
                 pts = float(pt_m.group(1)) if pt_m else np.nan
-                src_lbl = "공시제목" if pd.notna(pts) else ""
-                if pd.isna(pts) and rno and out["벌점지정건수_2년"] <= 5:
-                    pts = fetch_dart_doc_penalty_points(session, api_key, rno)
-                    if pd.notna(pts):
-                        src_lbl = "DART원문"
+                src_lbl = "공시제목" if pd.notna(pts) else "원문확인필요"
                 if pd.notna(pts):
                     out["추정벌점합계"] = round(out["추정벌점합계"] + pts, 2)
                     if rdt_raw >= bgn_1y:
                         out["추정벌점합계_1년"] = round(out["추정벌점합계_1년"] + pts, 2)
-                else:
-                    src_lbl = "원문확인필요"
+                elif rno and len(penalty_doc_targets) < 5:
+                    penalty_doc_targets.append((len(out["벌점공시목록_2년"]), rno, rdt_raw))
                 out["벌점공시목록_2년"].append({
                     "접수일": rdt, "보고서명": rnm, "추출벌점": pts, "추출출처": src_lbl, "링크": link
                 })
@@ -1412,7 +2248,6 @@ def fetch_dart_all(code, corp_code, api_key, corp_err_msg=""):
                 out["회생파산부도_공시"].append({"접수일": rdt, "보고서명": rnm, "링크": link})
                 out["위험공시전체"].append({"구분": "회생/파산", "접수일": rdt, "보고서명": rnm, "링크": link})
 
-        # KRX 관리종목·실질심사 추가 공시 탐지 (정기보고서 미제출/지연, 회계위반, 영업정지, 부도, 지배구조·주식분산)
         if any(k in clean_rnm for k in ("보고서미제출", "감사보고서제출지연", "제출기한연장", "정기보고서제출지연")):
             out["정기보고서미제출_공시"].append({"접수일": rdt, "보고서명": rnm, "링크": link})
             out["위험공시전체"].append({"구분": "보고서미제출/지연", "접수일": rdt, "보고서명": rnm, "링크": link})
@@ -1433,6 +2268,22 @@ def fetch_dart_all(code, corp_code, api_key, corp_err_msg=""):
             out["지배구조분산_공시"].append({"접수일": rdt, "보고서명": rnm, "링크": link})
             out["위험공시전체"].append({"구분": "지배구조/주식분산", "접수일": rdt, "보고서명": rnm, "링크": link})
 
+    if penalty_doc_targets:
+        with ThreadPoolExecutor(max_workers=min(5, len(penalty_doc_targets))) as pool:
+            pfuts = {
+                pool.submit(fetch_dart_doc_penalty_points, session, key_s, rno): (list_idx, rdt_raw)
+                for list_idx, rno, rdt_raw in penalty_doc_targets
+            }
+            for fut in as_completed(pfuts):
+                list_idx, rdt_raw = pfuts[fut]
+                pts = fut.result()
+                if pd.notna(pts):
+                    out["벌점공시목록_2년"][list_idx]["추출벌점"] = pts
+                    out["벌점공시목록_2년"][list_idx]["추출출처"] = "DART원문"
+                    out["추정벌점합계"] = round(out["추정벌점합계"] + pts, 2)
+                    if rdt_raw >= bgn_1y:
+                        out["추정벌점합계_1년"] = round(out["추정벌점합계_1년"] + pts, 2)
+
     out["최대주주변경횟수_1년"] = len(owner_change_dates)
     out["횡령배임최근발생일"] = format_ymd(embezzle_latest_dt) if embezzle_latest_dt else ""
     out["관리종목해제일"] = format_ymd(mgmt_release_dt) if mgmt_release_dt else ""
@@ -1450,16 +2301,7 @@ def fetch_dart_all(code, corp_code, api_key, corp_err_msg=""):
     if delist_hits:
         out["상장폐지위험"] = f"위험 ({len(delist_hits)}건 포착)"
 
-    # 4) 전환사채(CB) 발행결정 (최근 3년)
-    cb_data = dart_get_json(
-        session,
-        "https://opendart.fss.or.kr/api/cvbdIsDecsn.json",
-        {
-            "crtfc_key": api_key.strip(),
-            "corp_code": corp_code,
-            "bgn_de": bgn_3y,
-            "end_de": end_de,
-        }, status_tracker=tracker)
+    cb_data = phase1_res.get(("cb", 0))
     if cb_data and str(cb_data.get("status", "")) == "000":
         raw_list = cb_data.get("list", [])
         dedup = {}
@@ -1494,36 +2336,6 @@ def fetch_dart_all(code, corp_code, api_key, corp_err_msg=""):
             out["cb_df"] = pd.DataFrame(cb_rows)
             out["cb_total_eok"] = round(total_won / 1e8, 1)
 
-    # 5) DART 주식의 총수 현황 (stockTotqySttus.json) -> 네이버 상장주식수 누락 시 보완용
-    is_pref_code = bool(re.search(r"[5789KLM]$", str(code).upper()))
-    for yr in (cur_yr, cur_yr - 1):
-        found_sh = False
-        for rpt_cd in ("11014", "11012", "11013", "11011"):  # 3분기 -> 반기 -> 1분기 -> 사업보고서
-            st_data = dart_get_json(
-                session,
-                "https://opendart.fss.or.kr/api/stockTotqySttus.json",
-                {
-                    "crtfc_key": api_key.strip(),
-                    "corp_code": corp_code,
-                    "bsns_year": str(yr),
-                    "reprt_code": rpt_cd,
-                }, status_tracker=tracker)
-            if st_data and str(st_data.get("status", "")) == "000" and st_data.get("list"):
-                target_se = "우선주" if is_pref_code else "보통주"
-                for row_s in st_data["list"]:
-                    se = str(row_s.get("se", "")).strip()
-                    if target_se in se:
-                        sh_cnt = parse_number(row_s.get("istc_totqy"))
-                        if pd.notna(sh_cnt) and sh_cnt > 0:
-                            out["dart_상장주식수"] = sh_cnt
-                            found_sh = True
-                            break
-                if found_sh:
-                    break
-        if found_sh:
-            break
-
-    # Open DART 최종 정상 조회 여부 판정
     if tracker["fatal_errors"]:
         out["dart_ok"] = False
         out["dart_error_reason"] = "Open DART API 오류가 발생했습니다: " + tracker["fatal_errors"][0]
@@ -1537,6 +2349,16 @@ def fetch_dart_all(code, corp_code, api_key, corp_err_msg=""):
 
     return out
 
+
+def fetch_dart_all(code, corp_code, api_key, corp_err_msg=""):
+    cache_key = ("dart_all", str(code), str(corp_code), str(api_key or "").strip()[:12], str(corp_err_msg))
+    hit, val = ttl_cache_get(cache_key, ttl_sec=600)
+    if hit:
+        return val
+    res = _fetch_dart_all_raw(code, corp_code, api_key, corp_err_msg=corp_err_msg)
+    if res.get("dart_ok"):
+        ttl_cache_set(cache_key, res)
+    return res
 
 
 # ==============================================================================
@@ -1802,37 +2624,31 @@ def classify_news_article(title, custom_kws=None):
     }
 
 
-@st.cache_data(ttl=300, show_spinner=False)
-def fetch_issue_news(code, stock_name, lookback_days=180, custom_keywords=""):
+def _fetch_issue_news_raw(code, stock_name, lookback_days=180, custom_keywords="", fast_mode=False):
     """
-    네이버증권 종목뉴스 + 구글뉴스 RSS(intitle)에서 '조회종목을 직접 대상으로 한 기사'만
-    엄선하여 중요이슈(횡령·압수수색·소송·임상시험·상폐 등)로 분류
+    네이버증권 종목뉴스 + 구글뉴스 RSS(intitle) 병렬 수집 -> '조회종목 직접대상 기사' 정밀필터링
     """
-    session = requests.Session()
+    session = get_http_sessions()["news"]
     clean_name = clean_stock_name_for_search(stock_name)
     custom_kws = [k.strip() for k in re.split(r"[,;/]", str(custom_keywords or "")) if k.strip()]
 
     now_dt = datetime.datetime.now()
     cutoff_dt = now_dt - datetime.timedelta(days=lookback_days)
 
-    raw_articles = []
-    naver_cnt = 0
-    google_cnt = 0
-
-    # 1) 네이버증권 모바일 종목뉴스 API (최신 최대 100건 스캔)
-    for page in (1, 2):
+    def _fetch_naver_api_page(page):
+        out_rows = []
         try:
             r = session.get(
                 f"https://m.stock.naver.com/api/news/stock/{code}",
                 params={"pageSize": 50, "page": page},
                 headers=API_HEADERS,
-                timeout=8,
+                timeout=(2.0, 3.2),
             )
             if r.status_code != 200:
-                break
+                return out_rows
             clusters = r.json()
-            if not isinstance(clusters, list) or not clusters:
-                break
+            if not isinstance(clusters, list):
+                return out_rows
             for cl in clusters:
                 items = cl.get("items") if isinstance(cl, dict) else None
                 if not items:
@@ -1846,7 +2662,7 @@ def fetch_issue_news(code, stock_name, lookback_days=180, custom_keywords=""):
                     oid = str(it.get("officeId") or "").strip()
                     aid = str(it.get("articleId") or "").strip()
                     link = f"https://n.news.naver.com/mnews/article/{oid}/{aid}" if (oid and aid) else ""
-                    raw_articles.append({
+                    out_rows.append({
                         "dt": dt_obj,
                         "보도일": dt_obj.strftime("%Y-%m-%d %H:%M") if dt_obj else "-",
                         "기사제목": title,
@@ -1854,51 +2670,77 @@ def fetch_issue_news(code, stock_name, lookback_days=180, custom_keywords=""):
                         "출처": "네이버증권",
                         "원문링크": link,
                     })
-                    naver_cnt += 1
         except Exception:
-            break
+            pass
+        return out_rows
 
-    # 2) 네이버증권 PC 종목뉴스 HTML 보완
-    if naver_cnt < 5:
-        for page in (1, 2):
-            try:
-                rp = session.get(
-                    "https://finance.naver.com/item/news_news.naver",
-                    params={"code": code, "page": page, "sm": "title_entity_id.basic", "clusterId": ""},
-                    headers=PC_HEADERS,
-                    timeout=8,
-                )
-                if rp.status_code != 200:
-                    break
-                soup = BeautifulSoup(decode_naver_html(rp), "html.parser")
-                rows = soup.select("table.type5 tbody tr")
-                if not rows:
-                    break
-                for tr in rows:
-                    a_tag = tr.select_one("td.title a")
-                    if not a_tag:
-                        continue
-                    title = html.unescape(a_tag.get_text(" ", strip=True))
-                    href = a_tag.get("href", "")
-                    link = f"https://finance.naver.com{href}" if href.startswith("/") else href
-                    info_td = tr.select_one("td.info")
-                    date_td = tr.select_one("td.date")
-                    office = info_td.get_text(strip=True) if info_td else "네이버증권"
-                    dt_obj = parse_news_datetime(date_td.get_text(strip=True) if date_td else "")
-                    raw_articles.append({
-                        "dt": dt_obj,
-                        "보도일": dt_obj.strftime("%Y-%m-%d %H:%M") if dt_obj else "-",
-                        "기사제목": title,
-                        "언론사": office,
-                        "출처": "네이버증권",
-                        "원문링크": link,
-                    })
-                    naver_cnt += 1
-            except Exception:
-                break
+    def _fetch_naver_pc_page(page):
+        out_rows = []
+        try:
+            rp = session.get(
+                "https://finance.naver.com/item/news_news.naver",
+                params={"code": code, "page": page, "sm": "title_entity_id.basic", "clusterId": ""},
+                headers=PC_HEADERS,
+                timeout=(2.0, 3.2),
+            )
+            if rp.status_code != 200:
+                return out_rows
+            soup = make_soup(decode_naver_html(rp))
+            for tr in soup.select("table.type5 tbody tr"):
+                a_tag = tr.select_one("td.title a")
+                if not a_tag:
+                    continue
+                title = html.unescape(a_tag.get_text(" ", strip=True))
+                href = a_tag.get("href", "")
+                link = f"https://finance.naver.com{href}" if href.startswith("/") else href
+                info_td = tr.select_one("td.info")
+                date_td = tr.select_one("td.date")
+                office = info_td.get_text(strip=True) if info_td else "네이버증권"
+                dt_obj = parse_news_datetime(date_td.get_text(strip=True) if date_td else "")
+                out_rows.append({
+                    "dt": dt_obj,
+                    "보도일": dt_obj.strftime("%Y-%m-%d %H:%M") if dt_obj else "-",
+                    "기사제목": title,
+                    "언론사": office,
+                    "출처": "네이버증권",
+                    "원문링크": link,
+                })
+        except Exception:
+            pass
+        return out_rows
 
-    # 3) 구글뉴스 RSS — intitle:"종목명" 연산자로 제목에 종목명이 직접 포함된 이슈 기사만 수집
-    if clean_name and not clean_name.isdigit():
+    def _fetch_google_rss(q_str):
+        out_rows = []
+        try:
+            encoded_q = urllib.parse.quote(q_str)
+            rss_url = f"https://news.google.com/rss/search?q={encoded_q}&hl=ko&gl=KR&ceid=KR:ko"
+            rg = session.get(rss_url, headers=PC_HEADERS, timeout=(1.5, 2.5))
+            if rg.status_code != 200 or "<item>" not in rg.text:
+                return out_rows
+            root = ET.fromstring(rg.content)
+            for item in root.findall(".//item")[:40]:
+                raw_title = html.unescape((item.findtext("title") or "").strip())
+                if not raw_title:
+                    continue
+                source_el = item.find("source")
+                office = (source_el.text or "").strip() if source_el is not None else ""
+                clean_title = re.sub(r"\s+-\s+" + re.escape(office) + r"$", "", raw_title).strip() if office else raw_title
+                dt_obj = parse_news_datetime(item.findtext("pubDate") or "")
+                link = (item.findtext("link") or "").strip()
+                out_rows.append({
+                    "dt": dt_obj,
+                    "보도일": dt_obj.strftime("%Y-%m-%d %H:%M") if dt_obj else "-",
+                    "기사제목": clean_title,
+                    "언론사": office or "구글뉴스",
+                    "출처": "구글뉴스",
+                    "원문링크": link,
+                })
+        except Exception:
+            pass
+        return out_rows
+
+    rss_queries = []
+    if (not fast_mode) and clean_name and not clean_name.isdigit():
         rss_queries = [
             f'intitle:"{clean_name}" (횡령 OR 배임 OR 압수수색 OR 검찰 OR 구속 OR 기소 OR 분식회계 OR 주가조작 OR 상장폐지 OR 거래정지 OR 감사의견)',
             f'intitle:"{clean_name}" (소송 OR 피소 OR 가압류 OR 경영권분쟁 OR 임상시험 OR 임상 OR FDA OR 식약처 OR 품목허가 OR 허가취소 OR 계약해지 OR 과징금 OR 영업정지 OR 회생 OR 파산)',
@@ -1907,36 +2749,41 @@ def fetch_issue_news(code, stock_name, lookback_days=180, custom_keywords=""):
             joined_custom = " OR ".join(custom_kws[:8])
             rss_queries.append(f'intitle:"{clean_name}" ({joined_custom})')
 
-        for q_str in rss_queries:
-            try:
-                encoded_q = urllib.parse.quote(q_str)
-                rss_url = f"https://news.google.com/rss/search?q={encoded_q}&hl=ko&gl=KR&ceid=KR:ko"
-                rg = session.get(rss_url, headers=PC_HEADERS, timeout=8)
-                if rg.status_code != 200 or "<item>" not in rg.text:
-                    continue
-                root = ET.fromstring(rg.content)
-                for item in root.findall(".//item")[:40]:
-                    raw_title = html.unescape((item.findtext("title") or "").strip())
-                    if not raw_title:
-                        continue
-                    source_el = item.find("source")
-                    office = (source_el.text or "").strip() if source_el is not None else ""
-                    clean_title = re.sub(r"\s+-\s+" + re.escape(office) + r"$", "", raw_title).strip() if office else raw_title
-                    dt_obj = parse_news_datetime(item.findtext("pubDate") or "")
-                    link = (item.findtext("link") or "").strip()
-                    raw_articles.append({
-                        "dt": dt_obj,
-                        "보도일": dt_obj.strftime("%Y-%m-%d %H:%M") if dt_obj else "-",
-                        "기사제목": clean_title,
-                        "언론사": office or "구글뉴스",
-                        "출처": "구글뉴스",
-                        "원문링크": link,
-                    })
-                    google_cnt += 1
-            except Exception:
-                continue
+    raw_articles = []
+    naver_cnt = 0
+    google_cnt = 0
 
-    # 4) 기간 필터 + 조회종목 직접대상 정밀필터 + 중복 제거 + 제목 기준 중요이슈 분류
+    pool = ThreadPoolExecutor(max_workers=5)
+    try:
+        futs = {}
+        for p in (1, 2):
+            futs[pool.submit(_fetch_naver_api_page, p)] = "naver"
+        for q_str in rss_queries:
+            futs[pool.submit(_fetch_google_rss, q_str)] = "google"
+
+        try:
+            for fut in as_completed(futs, timeout=2.8):
+                src_kind = futs[fut]
+                try:
+                    rows_got = fut.result() or []
+                except Exception:
+                    rows_got = []
+                raw_articles.extend(rows_got)
+                if src_kind == "naver":
+                    naver_cnt += len(rows_got)
+                else:
+                    google_cnt += len(rows_got)
+        except FuturesTimeoutError:
+            pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    if naver_cnt < 5:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for rows_got in pool.map(_fetch_naver_pc_page, (1, 2)):
+                raw_articles.extend(rows_got)
+                naver_cnt += len(rows_got)
+
     dedup_map = {}
     filtered_out_cnt = 0
 
@@ -1954,7 +2801,6 @@ def fetch_issue_news(code, stock_name, lookback_days=180, custom_keywords=""):
         if not tkey:
             continue
 
-        # 이슈 키워드 역시 제목 기준만 매칭 (본문 꼬리말 오탐 차단)
         cls = classify_news_article(art["기사제목"], custom_kws)
         enriched = {
             "위험등급": cls["위험등급"],
@@ -2016,6 +2862,18 @@ def fetch_issue_news(code, stock_name, lookback_days=180, custom_keywords=""):
         "source_stats": {"네이버증권": naver_cnt, "구글뉴스": google_cnt},
         "top_headlines": [f"[{x['보도일'][:10]}][{x['탐지키워드']}] {x['기사제목']}" for x in issue_list[:3]],
     }
+
+
+def fetch_issue_news(code, stock_name, lookback_days=180, custom_keywords="", fast_mode=False):
+    cache_key = ("issue_news", str(code), str(stock_name), int(lookback_days), str(custom_keywords or "").strip(), bool(fast_mode))
+    hit, val = ttl_cache_get(cache_key, ttl_sec=300)
+    if hit:
+        return val
+    res = _fetch_issue_news_raw(
+        code, stock_name, lookback_days=lookback_days, custom_keywords=custom_keywords, fast_mode=fast_mode
+    )
+    ttl_cache_set(cache_key, res)
+    return res
 
 
 # ==============================================================================
@@ -2848,7 +3706,7 @@ def _render_dart_alert_popup_body(stock_name, stock_code, reason):
     )
     pc1, pc2 = st.columns(2)
     if pc1.button("🔄 캐시 초기화 후 재조회", type="primary", use_container_width=True, key="dart_popup_retry_btn"):
-        st.cache_data.clear()
+        clear_all_caches()
         st.session_state["last_dart_popup_sig"] = ""
         st.rerun()
     if pc2.button("확인 (닫기)", use_container_width=True, key="dart_popup_close_btn"):
@@ -2897,49 +3755,90 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
-# URL 쿼리 파라미터(?q=삼성전자) 및 세션 상태 연동 (모바일 링크 공유 즉시 조회 지원)
+# ==============================================================================
+# 통합 검색 상태 관리 (엔터 즉시 조회 + 상단/사이드바/최근종목 완전 동기화)
+# ==============================================================================
+def _commit_search_query(raw_q, code_hint=""):
+    q_clean = str(raw_q or "").strip()
+    if not q_clean:
+        return
+    st.session_state["active_query"] = q_clean
+    st.session_state["active_code_hint"] = str(code_hint or "").strip().upper()
+    st.session_state["top_search_input"] = q_clean
+    st.session_state["sidebar_search_input"] = q_clean
+    try:
+        st.query_params["q"] = q_clean
+    except Exception:
+        pass
+
+
+def _on_top_form_submit():
+    _commit_search_query(st.session_state.get("top_search_input", ""), code_hint="")
+
+
+def _on_sidebar_search_change():
+    _commit_search_query(st.session_state.get("sidebar_search_input", ""), code_hint="")
+
+
+def _on_select_recent_stock(stock_name, stock_code):
+    _commit_search_query(stock_name, code_hint=stock_code)
+
+
+def _on_clear_cache_click():
+    clear_all_caches()
+    st.session_state["last_dart_popup_sig"] = ""
+
+
 if "active_query" not in st.session_state:
     qp_val = ""
     try:
         qp_val = str(st.query_params.get("q") or st.query_params.get("code") or "").strip()
     except Exception:
         qp_val = ""
-    st.session_state["active_query"] = qp_val if qp_val else "삼성전자"
-if "active_code_hint" not in st.session_state:
-    st.session_state["active_code_hint"] = ""
-if "recent_stocks" not in st.session_state:
-    st.session_state["recent_stocks"] = []
-if "last_dart_popup_sig" not in st.session_state:
-    st.session_state["last_dart_popup_sig"] = ""
+    init_q = qp_val if qp_val else "삼성전자"
+    st.session_state["active_query"] = init_q
+    st.session_state["top_search_input"] = init_q
+    st.session_state["sidebar_search_input"] = init_q
+else:
+    st.session_state.setdefault("top_search_input", st.session_state["active_query"])
+    st.session_state.setdefault("sidebar_search_input", st.session_state["active_query"])
 
-# [모바일·외부 접속 최적화] 사이드바를 열지 않고도 메인 화면 최상단에서 바로 종목 검색 가능
-with st.form("top_mobile_search_form", clear_on_submit=False):
+st.session_state.setdefault("active_code_hint", "")
+st.session_state.setdefault("recent_stocks", [])
+st.session_state.setdefault("last_dart_popup_sig", "")
+
+try:
+    _form_kwargs = {"clear_on_submit": False}
+    if "enter_to_submit" in inspect.signature(st.form).parameters:
+        _form_kwargs["enter_to_submit"] = True
+except Exception:
+    _form_kwargs = {"clear_on_submit": False}
+
+# [모바일·PC 통합 상단 검색바] 종목명/코드 입력 후 Enter 또는 버튼 클릭 시 1회 즉시 조회
+with st.form("top_mobile_search_form", **_form_kwargs):
     ms_c1, ms_c2 = st.columns([3.8, 1.2])
-    top_q_val = ms_c1.text_input(
+    ms_c1.text_input(
         "종목명 또는 6자리 종목코드 검색",
-        value=st.session_state["active_query"],
-        placeholder="종목명 또는 6자리 코드 입력 (예: 삼성전자, 오스코텍, 경남제약)",
+        key="top_search_input",
+        placeholder="종목명 또는 6자리 코드 입력 후 Enter (예: 삼성전자, 오스코텍, 경남제약)",
         label_visibility="collapsed",
     )
-    top_search_clicked = ms_c2.form_submit_button("🔍 종목 조회", type="primary", use_container_width=True)
-    if top_search_clicked and top_q_val.strip():
-        st.session_state["active_query"] = top_q_val.strip()
-        st.session_state["active_code_hint"] = ""
-        try:
-            st.query_params["q"] = top_q_val.strip()
-        except Exception:
-            pass
+    ms_c2.form_submit_button(
+        "🔍 종목 조회",
+        type="primary",
+        use_container_width=True,
+        on_click=_on_top_form_submit,
+    )
 
-# 최근 검색종목 10개 한줄 나열 영역 (종목 조회 확정 후 최신 항목까지 즉시 반영)
 recent_bar_slot = st.container()
 
 st.markdown(
-    '<div class="quick-search-hint">📱 <b>모바일 팁:</b> 위 검색창에서 바로 조회할 수 있으며, 왼쪽 상단 <b>&gt;</b> 메뉴에서 대출금액·담보주식수 등 상세 심사 조건을 조정할 수 있습니다.</div>',
+    '<div class="quick-search-hint">💡 <b>빠른 조회:</b> 위 검색창에 종목명·코드를 입력하고 <b>Enter</b>를 누르면 바로 조회됩니다. 상세 심사 조건은 왼쪽 상단 <b>&gt;</b> 메뉴에서 조정할 수 있습니다.</div>',
     unsafe_allow_html=True,
 )
 
-# Open DART 미조회 경고 배너 슬롯
 dart_alert_slot = st.container()
+perf_badge_slot = st.container()
 
 with st.sidebar:
     st.header("⚙️ 심사 조건 및 API 설정")
@@ -2951,20 +3850,12 @@ with st.sidebar:
         st.warning(f"⚠️ Open DART 미연결: {corp_map_err or '인증키 확인 필요'}")
 
     st.divider()
-    sidebar_q = st.text_input(
-        "종목명 또는 6자리 코드",
-        value=st.session_state["active_query"],
+    st.text_input(
+        "종목명 또는 6자리 코드 (Enter 조회)",
+        key="sidebar_search_input",
         placeholder="예: 삼성전자, 오스코텍, 005930",
+        on_change=_on_sidebar_search_change,
     )
-    if sidebar_q.strip() and sidebar_q.strip() != st.session_state["active_query"]:
-        st.session_state["active_query"] = sidebar_q.strip()
-        st.session_state["active_code_hint"] = ""
-        try:
-            st.query_params["q"] = sidebar_q.strip()
-        except Exception:
-            pass
-
-    query_input = st.session_state["active_query"]
 
     st.divider()
     st.subheader("⚖️ 스탁론 심사 파라미터")
@@ -2997,6 +3888,11 @@ with st.sidebar:
             value="",
             placeholder="예: 리베이트, 기술유출, 국세청",
         )
+        fast_news_mode = st.checkbox(
+            "⚡ 초고속 모드 (구글뉴스 생략 · 네이버뉴스만 조회)",
+            value=False,
+            help="구글뉴스 RSS를 건너뛰고 네이버 종목뉴스만 수집해 다수 종목 연속 심사 시 속도를 극대화합니다.",
+        )
 
     with st.expander("현금인출 허용요건 시뮬레이터 (선택)"):
         withdraw_ratio_pct = st.number_input("인출금액 / 계좌평가금액 (%)", min_value=0.0, max_value=100.0, value=10.0, step=1.0)
@@ -3004,29 +3900,38 @@ with st.sidebar:
         post_blocked_pct = st.number_input("인출 후 매수불가종목 비중 (%)", min_value=0.0, max_value=100.0, value=40.0, step=5.0)
 
     b_col1, b_col2 = st.columns([1.4, 1.0])
-    b_col1.button("🚀 실시간 심사 실행", type="primary", use_container_width=True)
-    if b_col2.button("🔄 캐시 초기화", use_container_width=True, help="저장된 캐시를 비우고 네이버·DART에서 최신 시세를 다시 받아옵니다."):
-        st.cache_data.clear()
-        st.session_state["last_dart_popup_sig"] = ""
-        st.rerun()
+    b_col1.button(
+        "🚀 실시간 심사 실행",
+        type="primary",
+        use_container_width=True,
+        on_click=_on_sidebar_search_change,
+    )
+    b_col2.button(
+        "🔄 캐시 초기화",
+        use_container_width=True,
+        help="저장된 캐시를 비우고 네이버·DART에서 최신 시세를 다시 받아옵니다.",
+        on_click=_on_clear_cache_click,
+    )
 
-candidates = search_stock_candidates(query_input, name_to_code, code_to_name)
+query_input = st.session_state["active_query"]
+
+candidates = search_stock_candidates(query_input, name_to_code, code_to_name, code_hint=st.session_state.get("active_code_hint", ""))
 if not candidates:
-    # 검색 실패 시에도 기존 최근 검색종목 바는 표시
     with recent_bar_slot:
         rec_list = st.session_state.get("recent_stocks", [])[:10]
         if rec_list:
-            st.markdown('<div class="recent-stocks-label">🕘 최근 검색종목 (최대 10개)</div><div class="recent-stocks-marker"></div>', unsafe_allow_html=True)
+            st.markdown(
+                f'<div class="recent-stocks-label">🕘 최근 검색종목 ({len(rec_list)}/10)</div><div class="recent-stocks-marker"></div>',
+                unsafe_allow_html=True,
+            )
             r_cols = st.columns(len(rec_list))
             for i_r, r_item in enumerate(rec_list):
-                if r_cols[i_r].button(r_item["name"], key=f"recent_stock_fail_{i_r}_{r_item['code']}"):
-                    st.session_state["active_query"] = r_item["name"]
-                    st.session_state["active_code_hint"] = r_item["code"]
-                    try:
-                        st.query_params["q"] = r_item["name"]
-                    except Exception:
-                        pass
-                    st.rerun()
+                r_cols[i_r].button(
+                    r_item["name"],
+                    key=f"recent_stock_fail_{i_r}_{r_item['code']}",
+                    on_click=_on_select_recent_stock,
+                    args=(r_item["name"], r_item["code"]),
+                )
     st.error(f"'{query_input}'에 해당하는 국내 상장종목을 찾지 못했습니다.")
     st.stop()
 
@@ -3040,45 +3945,81 @@ if len(candidates) > 1:
             0,
         ),
     )
-    chosen_label = st.selectbox("조회할 종목을 선택하세요:", opt_labels, index=default_idx)
+    chosen_label = st.selectbox(
+        "동일/유사 검색결과 선택:",
+        opt_labels,
+        index=default_idx,
+        key=f"cand_select_{query_input}_{code_hint}",
+    )
     selected = candidates[opt_labels.index(chosen_label)]
 else:
     selected = candidates[0]
 
 target_code = selected["code"]
 corp_code = code_to_corp.get(target_code, "")
+initial_stock_name = selected["name"] if selected["name"] and not selected["name"].isdigit() else code_to_name.get(target_code, selected["name"])
 
-with st.spinner(f"🔄 [{selected['name']} ({target_code})] 네이버증권 · Open DART · 중요이슈 최근기사 실시간 파싱 중..."):
-    naver = dict(fetch_naver_all(target_code))
+t_fetch_start = time.perf_counter()
+
+_n_cached, _ = ttl_cache_get(("naver_all", str(target_code)), 300)
+_d_cached, _ = ttl_cache_get(("dart_all", str(target_code), str(corp_code), str(dart_api_key or "").strip()[:12], str(corp_map_err)), 600)
+_news_cached, _ = ttl_cache_get(("issue_news", str(target_code), str(initial_stock_name), int(news_lookback_days), str(custom_news_keywords or "").strip(), bool(fast_news_mode)), 300)
+all_from_cache = _n_cached and _d_cached and _news_cached
+
+def _timed_call(fn, *args):
+    ts0 = time.perf_counter()
+    res_v = fn(*args)
+    return res_v, (time.perf_counter() - ts0)
+
+with st.spinner(f"⚡ [{initial_stock_name} ({target_code})] 네이버증권 · Open DART · 중요이슈 기사 초고속 병렬 조회 중..."):
+    with ThreadPoolExecutor(max_workers=3) as top_pool:
+        fut_naver = top_pool.submit(_timed_call, fetch_naver_all, target_code)
+        fut_dart = top_pool.submit(_timed_call, fetch_dart_all, target_code, corp_code, dart_api_key, corp_map_err)
+        fut_news = top_pool.submit(
+            _timed_call,
+            fetch_issue_news,
+            target_code,
+            initial_stock_name,
+            news_lookback_days,
+            custom_news_keywords,
+            fast_news_mode,
+        )
+        naver_raw, dt_naver = fut_naver.result()
+        dart, dt_dart = fut_dart.result()
+        news_data, dt_news = fut_news.result()
+        naver = dict(naver_raw)
+
     if not naver["종목명"]:
-        naver["종목명"] = selected["name"]
+        naver["종목명"] = initial_stock_name or selected["name"]
     if not naver["시장구분"] and selected["market"]:
         naver["시장구분"] = "코스닥" if "KOSDAQ" in selected["market"].upper() or "코스닥" in selected["market"] else "코스피"
 
-    # 최근 검색종목 10개 이력 자동 갱신
+    if (not initial_stock_name or initial_stock_name.isdigit()) and naver["종목명"] and not naver["종목명"].isdigit():
+        news_data, dt_news2 = _timed_call(
+            fetch_issue_news,
+            target_code,
+            naver["종목명"],
+            lookback_days=news_lookback_days,
+            custom_keywords=custom_news_keywords,
+            fast_mode=fast_news_mode,
+        )
+        dt_news += dt_news2
+
+    if pd.isna(naver["상장주식수"]) and dart.get("dart_ok"):
+        dart_sh = fetch_dart_shares_fallback(target_code, corp_code, dart_api_key)
+        if pd.notna(dart_sh):
+            naver["상장주식수"] = dart_sh
+            compute_prev_market_cap(naver)
+            if naver["전일시가총액_산출기준"] == "전일종가×상장주식수":
+                naver["전일시가총액_산출기준"] = "전일종가×DART발행주식수"
+            if pd.notna(naver["5일평균거래량"]) and naver["상장주식수"] > 0:
+                naver["월환산거래회전율_pct"] = round(((naver["5일평균거래량"] * 20.0) / naver["상장주식수"]) * 100.0, 2)
+
     st.session_state["recent_stocks"] = update_recent_stocks(
         st.session_state.get("recent_stocks", []),
         target_code,
         naver["종목명"] or selected["name"],
         max_items=10,
-    )
-
-    dart = fetch_dart_all(target_code, corp_code, dart_api_key, corp_err_msg=corp_map_err)
-
-    # 네이버에서 상장주식수를 못 가져온 경우 DART 발행주식총수로 보완 후 전일 시가총액 재계산
-    if pd.isna(naver["상장주식수"]) and pd.notna(dart.get("dart_상장주식수")):
-        naver["상장주식수"] = dart["dart_상장주식수"]
-        compute_prev_market_cap(naver)
-        if naver["전일시가총액_산출기준"] == "전일종가×상장주식수":
-            naver["전일시가총액_산출기준"] = "전일종가×DART발행주식수"
-        if pd.notna(naver["5일평균거래량"]) and naver["상장주식수"] > 0:
-            naver["월환산거래회전율_pct"] = round(((naver["5일평균거래량"] * 20.0) / naver["상장주식수"]) * 100.0, 2)
-
-    news_data = fetch_issue_news(
-        target_code,
-        naver["종목명"],
-        lookback_days=news_lookback_days,
-        custom_keywords=custom_news_keywords,
     )
 
     rms_params = {
@@ -3097,7 +4038,18 @@ with st.spinner(f"🔄 [{selected['name']} ({target_code})] 네이버증권 · O
     krx_cls = evaluate_krx_classification(naver, dart, news_data, rms_params)
     rms = evaluate_integrated_rms(naver, dart, rms_params, news_data=news_data, krx_cls=krx_cls)
 
-# 상단 검색창 바로 아래: 최근 검색종목 10개 한줄 나열
+fetch_elapsed = time.perf_counter() - t_fetch_start
+
+with perf_badge_slot:
+    if all_from_cache:
+        st.caption(f"⚡ 조회 완료: **{fetch_elapsed:.2f}초** (캐시 즉시응답) | 기준시각: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    else:
+        mode_tag = "초고속 병렬" if fast_news_mode else "실시간 병렬"
+        st.caption(
+            f"⚡ 조회 완료: **{fetch_elapsed:.2f}초** ({mode_tag} · 네이버 {dt_naver:.2f}s / DART {dt_dart:.2f}s / 뉴스 {dt_news:.2f}s) | "
+            f"기준시각: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+        )
+
 with recent_bar_slot:
     rec_list = st.session_state.get("recent_stocks", [])[:10]
     if rec_list:
@@ -3109,18 +4061,16 @@ with recent_bar_slot:
         for i_r, r_item in enumerate(rec_list):
             is_cur = (r_item["code"] == target_code)
             btn_type = "primary" if is_cur else "secondary"
-            if r_cols[i_r].button(r_item["name"], key=f"recent_stock_{i_r}_{r_item['code']}", type=btn_type):
-                st.session_state["active_query"] = r_item["name"]
-                st.session_state["active_code_hint"] = r_item["code"]
-                try:
-                    st.query_params["q"] = r_item["name"]
-                except Exception:
-                    pass
-                st.rerun()
+            r_cols[i_r].button(
+                r_item["name"],
+                key=f"recent_stock_{i_r}_{r_item['code']}",
+                type=btn_type,
+                on_click=_on_select_recent_stock,
+                args=(r_item["name"], r_item["code"]),
+            )
 
-# Open DART 미조회 시 알림 팝업 + 상단 경고 배너 표시
 if not dart.get("dart_ok", False):
-    dart_err_reason = dart.get("dart_error_reason") or "Open DART 공시·재무 데이터를 조회하지 못했습니다."
+    dart_err_reason = sanitize_error_msg(dart.get("dart_error_reason") or "Open DART 공시·재무 데이터를 조회하지 못했습니다.")
     popup_sig = f"{target_code}|{dart_err_reason}"
     with dart_alert_slot:
         da_c1, da_c2 = st.columns([4.2, 1.0])
@@ -3174,32 +4124,35 @@ st.markdown(f"""
 """, unsafe_allow_html=True)
 
 # ==============================================================================
-# SECTION 1 & 2: 기본정보 · 시세 · 거래량 · 밸류에이션
+# SECTION 1 & 2: 기본정보 · 시세 · 거래량 · 밸류에이션 (화면 크기 자동 폰트 조절)
 # ==============================================================================
 st.markdown('<div class="sec-hdr">1~2. 종목 기본정보 · 시세 · 5일 거래량/대금 · 밸류에이션 (네이버증권 실시간)</div>', unsafe_allow_html=True)
 
-m1, m2, m3, m4, m5, m6 = st.columns(6)
-m1.metric("전일종가", fmt_num(naver["전일종가"], "원"))
-m2.metric("전일 시가총액", fmt_num(naver["전일시가총액_억원"], "억원", 1), help=f"산출기준: {naver['전일시가총액_산출기준'] or '-'}")
-m3.metric("5일 평균거래량", fmt_num(naver["5일평균거래량"], "주"))
-m4.metric("5일 평균거래대금", fmt_num(naver["5일평균거래대금_억원"], "억원", 1))
-m5.metric("PER", fmt_num(naver["PER"], "배", 2))
-m6.metric("FWD PER (12M)", fmt_num(naver["FWD_PER_12M"], "배", 2))
+basic_kpi_cards = [
+    {"label": "전일종가", "value": fmt_num(naver["전일종가"], "원")},
+    {"label": "전일 시가총액", "value": fmt_num(naver["전일시가총액_억원"], "억원", 1), "sub": f"기준: {naver['전일시가총액_산출기준'] or '-'}"},
+    {"label": "5일 평균거래량", "value": fmt_num(naver["5일평균거래량"], "주")},
+    {"label": "5일 평균거래대금", "value": fmt_num(naver["5일평균거래대금_억원"], "억원", 1)},
+    {"label": "PER", "value": fmt_num(naver["PER"], "배", 2)},
+    {"label": "FWD PER (12M)", "value": fmt_num(naver["FWD_PER_12M"], "배", 2)},
+]
+st.markdown(render_kpi_cards_html(basic_kpi_cards, grid_class="kpi-grid-basic"), unsafe_allow_html=True)
 
-st.dataframe(pd.DataFrame([{
-    "종목코드": naver["종목코드"],
-    "종목명": naver["종목명"],
-    "시장": rms["market"],
-    "업종": naver["업종"],
-    "전일 시가총액(억원)": fmt_num(naver["전일시가총액_억원"], "", 1),
-    "전일종가(원)": fmt_num(naver["전일종가"]),
-    "상장주식수(주)": fmt_num(naver["상장주식수"]),
-    "액면가(원)": fmt_num(naver["액면가"]),
-    "5일평균거래량(주)": fmt_num(naver["5일평균거래량"]),
-    "전일거래대금(억원)": fmt_num(naver["전일거래대금_억원"], "", 1),
-    "PER(배)": fmt_num(naver["PER"], "", 2),
-    "FWD PER 12M(배)": fmt_num(naver["FWD_PER_12M"], "", 2),
-}]), use_container_width=True, hide_index=True)
+basic_kv_items = [
+    ("종목코드", naver["종목코드"]),
+    ("종목명", naver["종목명"]),
+    ("시장", rms["market"]),
+    ("업종", naver["업종"]),
+    ("전일 시가총액(억원)", fmt_num(naver["전일시가총액_억원"], "", 1)),
+    ("전일종가(원)", fmt_num(naver["전일종가"])),
+    ("상장주식수(주)", fmt_num(naver["상장주식수"])),
+    ("액면가(원)", fmt_num(naver["액면가"])),
+    ("5일평균거래량(주)", fmt_num(naver["5일평균거래량"])),
+    ("전일거래대금(억원)", fmt_num(naver["전일거래대금_억원"], "", 1)),
+    ("PER(배)", fmt_num(naver["PER"], "", 2)),
+    ("FWD PER 12M(배)", fmt_num(naver["FWD_PER_12M"], "", 2)),
+]
+st.markdown(render_kv_grid_html(basic_kv_items), unsafe_allow_html=True)
 
 # ==============================================================================
 # SECTION 2.5 (UPGRADED): 한국거래소(KRX) 관리종목 편입 · 상장폐지 실질심사 분류기준
@@ -3209,11 +4162,38 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-k1, k2, k3, k4 = st.columns([1.7, 1.0, 1.0, 1.0])
-k1.metric("KRX 거래소 종합 분류", krx_cls["krx_grade"])
-k2.metric("관리종목 편입 기준 저촉", f"{krx_cls['mgmt_red_cnt']}건", delta=f"경계 {krx_cls['mgmt_warn_cnt']}건" if krx_cls["mgmt_warn_cnt"] else "경계 없음", delta_color="inverse")
-k3.metric("상폐 실질심사 사유 저촉", f"{krx_cls['subst_red_cnt']}건", delta=f"주의 {krx_cls['subst_warn_cnt']}건" if krx_cls["subst_warn_cnt"] else "주의 없음", delta_color="inverse")
-k4.metric("반기 자본잠식률 (2026신설)", fmt_num(dart.get("반기_자본잠식률"), "%", 1), help=f"기준: {dart.get('반기_기준시점') or '미조회'} (100% 완전자본잠식 시 상폐/실질심사)")
+hy_val_num = dart.get("반기_자본잠식률")
+hy_accent = "reject" if (pd.notna(hy_val_num) and hy_val_num >= 50.0) else ("caution" if (pd.notna(hy_val_num) and hy_val_num >= 10.0) else "")
+krx_kpi_cards = [
+    {
+        "label": "KRX 거래소 종합 분류",
+        "value": krx_cls["krx_grade"],
+        "is_text": True,
+        "wide": True,
+        "accent": krx_cls["krx_level"],
+    },
+    {
+        "label": "관리종목 편입 기준 저촉",
+        "value": f"{krx_cls['mgmt_red_cnt']}건",
+        "delta": f"경계 {krx_cls['mgmt_warn_cnt']}건" if krx_cls["mgmt_warn_cnt"] else "경계 없음",
+        "delta_kind": "warn" if krx_cls["mgmt_warn_cnt"] else "ok",
+        "accent": "reject" if krx_cls["mgmt_red_cnt"] > 0 else ("caution" if krx_cls["mgmt_warn_cnt"] > 0 else ""),
+    },
+    {
+        "label": "상폐 실질심사 사유 저촉",
+        "value": f"{krx_cls['subst_red_cnt']}건",
+        "delta": f"주의 {krx_cls['subst_warn_cnt']}건" if krx_cls["subst_warn_cnt"] else "주의 없음",
+        "delta_kind": "warn" if krx_cls["subst_warn_cnt"] else "ok",
+        "accent": "reject" if krx_cls["subst_red_cnt"] > 0 else ("caution" if krx_cls["subst_warn_cnt"] > 0 else ""),
+    },
+    {
+        "label": "반기 자본잠식률 (2026신설)",
+        "value": fmt_num(hy_val_num, "%", 1),
+        "sub": f"기준: {dart.get('반기_기준시점') or '미조회'}",
+        "accent": hy_accent,
+    },
+]
+st.markdown(render_kpi_cards_html(krx_kpi_cards, grid_class="kpi-grid-krx"), unsafe_allow_html=True)
 
 krx_filter_mode = st.radio(
     "분류기준 표시 필터",
@@ -3237,7 +4217,7 @@ with kt1:
     if "위험" in krx_filter_mode:
         mdf = mdf[mdf["판정"].str.startswith(("🔴", "🟠"))]
     if not mdf.empty:
-        st.dataframe(style_status_rows(mdf, "판정"), use_container_width=True, hide_index=True)
+        st.markdown(render_responsive_status_table(mdf, "판정"), unsafe_allow_html=True)
     else:
         st.success(f"{krx_cls['reg_mgmt']} 기준 위험·경계에 해당하는 관리종목 편입 사유가 없습니다.")
 
@@ -3249,13 +4229,13 @@ with kt2:
     if "위험" in krx_filter_mode:
         sdf = sdf[sdf["판정"].str.startswith(("🔴", "🟠"))]
     if not sdf.empty:
-        st.dataframe(style_status_rows(sdf, "판정"), use_container_width=True, hide_index=True)
+        st.markdown(render_responsive_status_table(sdf, "판정"), unsafe_allow_html=True)
     else:
         st.success(f"{krx_cls['reg_subst']} 기준 위험·주의에 해당하는 상장폐지 실질심사 사유가 없습니다.")
 
 with kt3:
     st.markdown(f"**{rms['market']} 시가총액 · 매출액 단계별 상향 기준 대조표 (2026.1.1~2029.1.1)**")
-    st.dataframe(style_status_rows(pd.DataFrame(rms["delist_matrix"]), "단계별 종합"), use_container_width=True, hide_index=True)
+    st.markdown(render_responsive_status_table(pd.DataFrame(rms["delist_matrix"]), "단계별 종합"), unsafe_allow_html=True)
     st.caption("※ 전일 시가총액(전일종가×상장주식수) 기준 판정 | 2027년부터 시가총액 완충장치(코스피 1,000억↑ / 코스닥 600억↑) 충족 시 매출액 요건 면제 적용")
 
 with kt4:
@@ -3269,7 +4249,7 @@ with kt4:
         {"점검 항목": "실질심사 심의단계 · 최대개선기간", "현재 상태": f"{proc['실질_심의']} / {proc['실질_개선']}"},
         {"점검 항목": "상장폐지 후 비상장거래 지원 ('26.1월 시행)", "현재 상태": "K-OTC 상장폐지기업부 6개월 거래지원 연계"},
     ])
-    st.dataframe(style_status_rows(proc_df, "현재 상태"), use_container_width=True, hide_index=True)
+    st.markdown(render_responsive_status_table(proc_df, "현재 상태"), unsafe_allow_html=True)
 
 # ==============================================================================
 # SECTION 3: 5년간 재무제표 (연간 / 분기별 / 차트)
