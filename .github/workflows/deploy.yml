@@ -1,0 +1,41 @@
+name: Deploy to Cloudtype
+
+on:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: '0 22 * * 0-4'   # 한국시간 평일(월~금) 오전 7:00 자동 재시작
+  workflow_dispatch:          # GitHub Actions 탭에서 수동 실행 버튼 허용
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Connect Cloudtype
+        uses: cloudtype-github-actions/connect@v1
+        with:
+          token: ${{ secrets.CLOUDTYPE_TOKEN }}
+          ghtoken: ${{ secrets.GHP_TOKEN }}
+
+      - name: Deploy
+        uses: cloudtype-github-actions/deploy@v1
+        with:
+          token: ${{ secrets.CLOUDTYPE_TOKEN }}
+          project: chanja28/stockloan-rms
+          stage: main
+          yaml: |
+            name: stock-risk
+            app: python@3.9
+            options:
+              ports: 8501
+              start: streamlit run app.py --server.port 8501 --server.address 0.0.0.0 --server.headless true --server.fileWatcherType none --browser.gatherUsageStats false
+              install: pip install -r requirements.txt
+            context:
+              git:
+                url: git@github.com:${{ github.repository }}.git
+                ref: ${{ github.ref }}
+              preset: python-streamlit
