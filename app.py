@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-스탁론 RMS 종목 리스크 실시간 심사 대시보드 v3.9 (블랙리스트 상단 표기 · 실시간 파일 업데이트 연동판)
+스탁론 RMS 종목 리스크 실시간 심사 대시보드 v4.0 (블랙리스트 상단 표기 · 전체 조회/사유별 필터/엑셀 내보내기 탭 탑재)
 - 반영 기준:
   1) [2025.01 관계기관 합동] 상장폐지 제도 개선방안 (2026~2029 시총/매출 단계별 상향, 2회 연속 감사의견 미달 즉시상폐,
      해소 시 실질심사, 분할재상장 존속법인 심사, 형식·실질 병행심사 및 개선기간/심의단계 축소)
@@ -1772,6 +1772,685 @@ def render_blacklist_top_banner_html(bl_info, stock_name, stock_code, product_ty
         f'</div>'
         f'</div>'
     )
+
+
+
+NON_STOCK_BL_REGEX = re.compile(
+    r"(?:^(?:KODEX|TIGER|RISE|PLUS|ACE|SOL|HANARO|KIWOOM|KBSTAR|KOSEF|ARIRANG|TIMEFOLIO|"
+    r"KoAct|1Q|WOORI|WON|HK|BNK|UNICORN|VITA|FOCUS|DAISHIN|POWER|MIGHTY|TREX|KINDEX|"
+    r"SMART|TRUE|QV|KB|신한|삼성|한국투자|미래에셋|메리츠|대신|하나|키움|NH|한화|교보|"
+    r"유진|IBK|DB|유안타|SK|현대차|신영|상상인)\s)|"
+    r"(?:스팩|SPAC|ETN|ETF|\(합성\)|레버리지|인버스|액티브|커버드콜|선물\b|리츠$)",
+    re.IGNORECASE,
+)
+
+
+def _is_non_stock_name(name):
+    return bool(NON_STOCK_BL_REGEX.search(str(name or "").strip()))
+
+
+def build_blacklist_explorer_bundle(bl_data):
+    """
+    현재 활성 블랙리스트(50%/100%)를 전체 조회·사유별 필터링·집계용 통합 DataFrame으로 구축 (TTL 캐시)
+    """
+    if not bl_data or not bl_data.get("loaded"):
+        empty_df = pd.DataFrame(columns=[
+            "종목코드", "종목명", "등재상품구분", "제한유형", "제한사유수",
+            "50%(일반) 사유", "100%(집중) 사유", "통합제한사유",
+        ])
+        return {
+            "df": empty_df,
+            "reason_summary_df": pd.DataFrame(columns=["제한사유", "전체 고유종목수", "50%(일반) 종목수", "100%(집중) 종목수", "비중(%)"]),
+            "reason_options": [],
+            "stats": {
+                "total_unique": 0, "both_cnt": 0, "only_50_cnt": 0,
+                "only_100_cnt": 0, "hold_cnt": 0, "stock_only_cnt": 0,
+            },
+        }
+
+    cache_key = (
+        "bl_explorer_bundle_v40",
+        bl_data.get("filename", ""),
+        bl_data.get("base_date", ""),
+        bl_data.get("source_label", ""),
+        bl_data.get("count_50", 0),
+        bl_data.get("count_100", 0),
+        bl_data.get("updated_at", ""),
+    )
+    hit, cached = ttl_cache_get(cache_key, ttl_sec=86400)
+    if hit:
+        return cached
+
+    m50 = bl_data.get("map_50") or {}
+    m100 = bl_data.get("map_100") or {}
+    all_codes = sorted(set(m50.keys()) | set(m100.keys()))
+
+    rows = []
+    reason_counts = {}
+    both_cnt = 0
+    only_50_cnt = 0
+    only_100_cnt = 0
+    hold_cnt = 0
+    stock_only_cnt = 0
+
+    for c in all_codes:
+        r50 = m50.get(c)
+        r100 = m100.get(c)
+        in50 = r50 is not None
+        in100 = r100 is not None
+        if in50 and in100:
+            both_cnt += 1
+            grp = "50%·100% 모두"
+        elif in50:
+            only_50_cnt += 1
+            grp = "50%(일반) 전용"
+        else:
+            only_100_cnt += 1
+            grp = "100%(집중) 전용"
+
+        nm = (r50["name"] if r50 and r50.get("name") else "") or (r100["name"] if r100 and r100.get("name") else "")
+        l50 = list(r50["reasons"]) if in50 else []
+        l100 = list(r100["reasons"]) if in100 else []
+        union_r = list(dict.fromkeys(l50 + l100))
+        rset = frozenset(union_r)
+        r50_set = frozenset(l50)
+        r100_set = frozenset(l100)
+
+        hold = (bool(r50.get("hold_blocked")) if in50 else False) or (bool(r100.get("hold_blocked")) if in100 else False)
+        if hold:
+            hold_cnt += 1
+
+        is_non_st = _is_non_stock_name(nm)
+        if not is_non_st:
+            stock_only_cnt += 1
+
+        for rs in rset:
+            if rs not in reason_counts:
+                reason_counts[rs] = [0, 0, 0]
+            reason_counts[rs][0] += 1
+            if rs in r50_set:
+                reason_counts[rs][1] += 1
+            if rs in r100_set:
+                reason_counts[rs][2] += 1
+
+        s50 = ", ".join(l50) if l50 else "-"
+        s100 = ", ".join(l100) if l100 else "-"
+        s_all = ", ".join(union_r) if union_r else "-"
+
+        rows.append({
+            "종목코드": c,
+            "종목명": nm,
+            "등재상품구분": grp,
+            "제한유형": "⛔ 매수·보유불가" if hold else "🚫 매수불가",
+            "제한사유수": len(union_r),
+            "50%(일반) 사유": s50,
+            "100%(집중) 사유": s100,
+            "통합제한사유": s_all,
+            "_in_50": in50,
+            "_in_100": in100,
+            "_hold_blocked": hold,
+            "_is_non_stock": is_non_st,
+            "_reasons_set": rset,
+            "_r50_set": r50_set,
+            "_r100_set": r100_set,
+            "_search_blob": f"{c} {nm} {s_all}".upper(),
+        })
+
+    df = pd.DataFrame(rows)
+    total_unique = len(df)
+
+    sorted_reasons = sorted(reason_counts.items(), key=lambda kv: (-kv[1][0], kv[0]))
+    reason_summary_rows = [
+        {
+            "제한사유": rs,
+            "전체 고유종목수": cnts[0],
+            "50%(일반) 종목수": cnts[1],
+            "100%(집중) 종목수": cnts[2],
+            "비중(%)": round((cnts[0] / total_unique) * 100.0, 1) if total_unique > 0 else 0.0,
+        }
+        for rs, cnts in sorted_reasons
+    ]
+    reason_summary_df = pd.DataFrame(reason_summary_rows)
+    reason_options = [(rs, cnts[0]) for rs, cnts in sorted_reasons]
+
+    bundle = {
+        "df": df,
+        "reason_summary_df": reason_summary_df,
+        "reason_options": reason_options,
+        "stats": {
+            "total_unique": total_unique,
+            "both_cnt": both_cnt,
+            "only_50_cnt": only_50_cnt,
+            "only_100_cnt": only_100_cnt,
+            "hold_cnt": hold_cnt,
+            "stock_only_cnt": stock_only_cnt,
+        },
+    }
+    ttl_cache_set(cache_key, bundle, max_entries=160)
+    return bundle
+
+
+def build_filtered_reason_summary(filtered_df):
+    """필터링된 종목 집합 기준 사유별 정확한 집계 요약표 생성"""
+    total_n = len(filtered_df)
+    if total_n == 0:
+        return pd.DataFrame(columns=["제한사유", "전체 고유종목수", "50%(일반) 종목수", "100%(집중) 종목수", "비중(%)"])
+    rc = {}
+    for rset, r50_set, r100_set in zip(
+        filtered_df["_reasons_set"], filtered_df["_r50_set"], filtered_df["_r100_set"]
+    ):
+        for rs in rset:
+            if rs not in rc:
+                rc[rs] = [0, 0, 0]
+            rc[rs][0] += 1
+            if rs in r50_set:
+                rc[rs][1] += 1
+            if rs in r100_set:
+                rc[rs][2] += 1
+    sorted_r = sorted(rc.items(), key=lambda kv: (-kv[1][0], kv[0]))
+    return pd.DataFrame([
+        {
+            "제한사유": rs,
+            "전체 고유종목수": cnts[0],
+            "50%(일반) 종목수": cnts[1],
+            "100%(집중) 종목수": cnts[2],
+            "비중(%)": round((cnts[0] / total_n) * 100.0, 1),
+        }
+        for rs, cnts in sorted_r
+    ])
+
+
+def export_blacklist_excel_bytes(filtered_df, bl_data, filter_summary_text):
+    """
+    필터링된 블랙리스트 종목표 + 사유별 집계요약을 서식 적용된 .xlsx 바이트로 생성
+    (openpyxl 미설치 시 UTF-8-SIG CSV로 자동 폴백)
+    """
+    export_cols = [
+        "종목코드", "종목명", "등재상품구분", "제한유형",
+        "제한사유수", "50%(일반) 사유", "100%(집중) 사유", "통합제한사유",
+    ]
+    clean_df = filtered_df[export_cols].copy() if not filtered_df.empty else pd.DataFrame(columns=export_cols)
+    summary_df = build_filtered_reason_summary(filtered_df) if not filtered_df.empty else pd.DataFrame(
+        columns=["제한사유", "전체 고유종목수", "50%(일반) 종목수", "100%(집중) 종목수", "비중(%)"]
+    )
+
+    sig_codes = ""
+    if not clean_df.empty:
+        sig_codes = f"{clean_df['종목코드'].iloc[0]}|{clean_df['종목코드'].iloc[-1]}|{len(clean_df)}"
+    cache_key = (
+        "bl_xlsx_export_v40",
+        bl_data.get("filename", ""),
+        bl_data.get("base_date", ""),
+        filter_summary_text,
+        sig_codes,
+    )
+    hit, cached = ttl_cache_get(cache_key, ttl_sec=600)
+    if hit:
+        return cached
+
+    try:
+        import openpyxl
+        from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+        from openpyxl.utils import get_column_letter
+
+        wb = openpyxl.Workbook()
+        font_name = "Malgun Gothic"
+        navy_dark = "1B365D"
+        navy_med = "2C4D75"
+        slate_bg = "EEF3F8"
+        border_c = "D0D7DE"
+
+        thin = Side(style="thin", color=border_c)
+        med = Side(style="medium", color=navy_dark)
+        hdr_border = Border(left=thin, right=thin, top=med, bottom=med)
+        grid_border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+        # Sheet 1: 필터링된 블랙리스트 종목표
+        ws = wb.active
+        ws.title = "블랙리스트_조회결과"
+        ws.views.sheetView[0].showGridLines = True
+
+        n_cols = len(export_cols)
+        last_col_letter = get_column_letter(n_cols)
+
+        ws.merge_cells(f"A1:{last_col_letter}1")
+        ws["A1"] = f"스탁론 블랙리스트 전체 조회 결과 ({bl_data.get('base_date', '-')} 기준 · {len(clean_df):,}종목)"
+        ws["A1"].font = Font(name=font_name, size=13, bold=True, color="FFFFFF")
+        ws["A1"].fill = PatternFill("solid", fgColor=navy_dark)
+        ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws.row_dimensions[1].height = 28
+
+        ws.merge_cells(f"A2:{last_col_letter}2")
+        ws["A2"] = f"원본파일: {bl_data.get('filename', '-')}  |  적용필터: {filter_summary_text}  |  추출일시: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}"
+        ws["A2"].font = Font(name=font_name, size=9, color="1E293B")
+        ws["A2"].fill = PatternFill("solid", fgColor=slate_bg)
+        ws["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws.row_dimensions[2].height = 20
+
+        ws.row_dimensions[3].height = 24
+        hdr_fill = PatternFill("solid", fgColor=navy_med)
+        hdr_font = Font(name=font_name, size=9, bold=True, color="FFFFFF")
+        for ci, h_txt in enumerate(export_cols, start=1):
+            c = ws.cell(3, ci, h_txt)
+            c.font = hdr_font
+            c.fill = hdr_fill
+            c.alignment = Alignment(horizontal="center", vertical="center")
+            c.border = hdr_border
+
+        red_font = Font(name=font_name, size=9, bold=True, color="991B1B")
+        base_font = Font(name=font_name, size=9, color="1F2328")
+        bold_font = Font(name=font_name, size=9, bold=True, color="1F2328")
+
+        for r_offset, row_vals in enumerate(clean_df.itertuples(index=False, name=None), start=4):
+            ws.append(list(row_vals))
+            ws.cell(r_offset, 1).number_format = "@"
+            ws.cell(r_offset, 1).alignment = Alignment(horizontal="center", vertical="center")
+            ws.cell(r_offset, 1).font = bold_font
+            ws.cell(r_offset, 2).font = bold_font
+            ws.cell(r_offset, 3).alignment = Alignment(horizontal="center", vertical="center")
+            ws.cell(r_offset, 4).alignment = Alignment(horizontal="center", vertical="center")
+            ws.cell(r_offset, 4).font = red_font if "보유불가" in str(row_vals[3]) else base_font
+            ws.cell(r_offset, 5).alignment = Alignment(horizontal="right", vertical="center")
+            ws.cell(r_offset, 5).number_format = "#,##0"
+
+        ws.freeze_panes = "C4"
+        ws.auto_filter.ref = f"A3:{last_col_letter}{max(3, len(clean_df) + 3)}"
+        col_widths = {1: 12, 2: 26, 3: 16, 4: 18, 5: 11, 6: 44, 7: 44, 8: 48}
+        for ci, w in col_widths.items():
+            ws.column_dimensions[get_column_letter(ci)].width = w
+
+        # Sheet 2: 사유별 집계 요약
+        ws2 = wb.create_sheet("사유별_집계요약")
+        ws2.views.sheetView[0].showGridLines = True
+        ws2.merge_cells("A1:E1")
+        ws2["A1"] = f"블랙리스트 사유별 종목 집계 ({bl_data.get('base_date', '-')} 기준 · 검색결과 {len(clean_df):,}종목)"
+        ws2["A1"].font = Font(name=font_name, size=12, bold=True, color="FFFFFF")
+        ws2["A1"].fill = PatternFill("solid", fgColor=navy_dark)
+        ws2["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws2.row_dimensions[1].height = 26
+
+        s_headers = ["제한사유", "전체 고유종목수", "50%(일반) 종목수", "100%(집중) 종목수", "비중(%)"]
+        ws2.row_dimensions[3].height = 24
+        for ci, h_txt in enumerate(s_headers, start=1):
+            c = ws2.cell(3, ci, h_txt)
+            c.font = hdr_font
+            c.fill = hdr_fill
+            c.alignment = Alignment(horizontal="center", vertical="center")
+            c.border = hdr_border
+
+        for idx_s, srow in enumerate(summary_df.itertuples(index=False, name=None), start=4):
+            ws2.row_dimensions[idx_s].height = 20
+            for ci, val in enumerate(srow, start=1):
+                cell = ws2.cell(idx_s, ci, val)
+                cell.font = bold_font if ci == 1 else base_font
+                cell.border = grid_border
+                if ci == 1:
+                    cell.alignment = Alignment(horizontal="left", vertical="center")
+                elif ci == 5:
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+                    cell.number_format = '0.0"%"'
+                else:
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+                    cell.number_format = "#,##0"
+
+        for ci, w in {1: 42, 2: 18, 3: 18, 4: 18, 5: 12}.items():
+            ws2.column_dimensions[get_column_letter(ci)].width = w
+
+        buf = io.BytesIO()
+        wb.save(buf)
+        result = (
+            buf.getvalue(),
+            "xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    except Exception:
+        csv_bytes = clean_df.to_csv(index=False).encode("utf-8-sig")
+        result = (csv_bytes, "csv", "text/csv")
+
+    ttl_cache_set(cache_key, result, max_entries=160)
+    return result
+
+
+def _apply_bl_preset(prod_val, hold_val, reasons_val, kw_val=""):
+    st.session_state["bl_exp_prod"] = prod_val
+    st.session_state["bl_exp_hold"] = hold_val
+    st.session_state["bl_exp_reasons"] = list(reasons_val)
+    st.session_state["bl_exp_kw"] = kw_val
+    st.session_state["bl_exp_logic"] = "OR (하나라도 포함)"
+
+
+def render_blacklist_explorer_tab(bl_data):
+    """'🚫 블랙리스트 전체 조회' 전용 탭 렌더링"""
+    if not bl_data or not bl_data.get("loaded"):
+        st.warning("현재 연동된 블랙리스트 엑셀 파일이 없습니다.")
+        st.info(
+            "👉 왼쪽 사이드바의 **[🚫 블랙리스트 파일 관리]**에서 최신 `.xlsx` 파일을 업로드하거나, "
+            "GitHub 저장소(또는 `app.py`와 같은 폴더)에 `*블랙리스트*.xlsx` 파일을 올려주시면 즉시 전체 조회가 활성화됩니다."
+        )
+        return
+
+    bundle = build_blacklist_explorer_bundle(bl_data)
+    full_df = bundle["df"]
+    stats = bundle["stats"]
+    reason_options = bundle["reason_options"]
+
+    st.markdown(
+        f'<div class="sec-hdr">🚫 블랙리스트 전체 종목 조회 · 사유별 필터 · 엑셀 내보내기 '
+        f'(기준일: {html.escape(str(bl_data["base_date"]))} · {html.escape(str(bl_data["filename"]))})</div>',
+        unsafe_allow_html=True,
+    )
+
+    bl_kpi_cards = [
+        {
+            "label": "전체 고유 등재 종목",
+            "value": f"{stats['total_unique']:,}종목",
+            "sub": f"개별주식 약 {stats['stock_only_cnt']:,} / ETF·스팩 등 {stats['total_unique'] - stats['stock_only_cnt']:,}",
+        },
+        {
+            "label": "50% · 100% 공통 등재",
+            "value": f"{stats['both_cnt']:,}종목",
+            "sub": f"50% 총 {bl_data['count_50']:,} / 100% 총 {bl_data['count_100']:,}",
+            "accent": "reject",
+        },
+        {
+            "label": "상품군 전용 등재",
+            "value": f"50% {stats['only_50_cnt']:,} / 100% {stats['only_100_cnt']:,}",
+            "sub": "한쪽 상품군에만 등재된 종목",
+            "accent": "caution",
+        },
+        {
+            "label": "⛔ 매수·보유불가 포함",
+            "value": f"{stats['hold_cnt']:,}종목",
+            "sub": "보유 자체 제한 사유 포함 종목",
+            "accent": "reject" if stats["hold_cnt"] > 0 else "",
+        },
+    ]
+    st.markdown(render_kpi_cards_html(bl_kpi_cards, grid_class="kpi-grid-krx"), unsafe_allow_html=True)
+
+    label_to_reason = {f"{rs} ({cnt:,}종목)": rs for rs, cnt in reason_options}
+    reason_to_label = {rs: lbl for lbl, rs in label_to_reason.items()}
+    all_reason_labels = list(label_to_reason.keys())
+
+    st.session_state.setdefault("bl_exp_prod", "전체 (50%+100%)")
+    st.session_state.setdefault("bl_exp_hold", "전체")
+    st.session_state.setdefault("bl_exp_reasons", [])
+    st.session_state.setdefault("bl_exp_logic", "OR (하나라도 포함)")
+    st.session_state.setdefault("bl_exp_kw", "")
+    st.session_state.setdefault("bl_exp_only_stock", False)
+
+    valid_sel = [x for x in st.session_state.get("bl_exp_reasons", []) if x in label_to_reason]
+    if valid_sel != st.session_state.get("bl_exp_reasons", []):
+        st.session_state["bl_exp_reasons"] = valid_sel
+
+    def _find_labels(keywords):
+        out_l = []
+        for rs, _cnt in reason_options:
+            if any(k in rs for k in keywords):
+                out_l.append(reason_to_label[rs])
+        return out_l
+
+    st.caption("⚡ **자주 쓰는 사유 빠른 필터 (원클릭 적용):**")
+    p_cols = st.columns(6)
+    p_cols[0].button(
+        "🔄 전체 초기화", key="bl_pre_reset", use_container_width=True,
+        on_click=_apply_bl_preset, args=("전체 (50%+100%)", "전체", [], ""),
+    )
+    p_cols[1].button(
+        "🚨 관리종목", key="bl_pre_mgmt", use_container_width=True,
+        on_click=_apply_bl_preset, args=("전체 (50%+100%)", "전체", _find_labels(["관리종목"]), ""),
+    )
+    p_cols[2].button(
+        "📉 시가총액미달", key="bl_pre_mcap", use_container_width=True,
+        on_click=_apply_bl_preset, args=("전체 (50%+100%)", "전체", _find_labels(["시가총액미달"]), ""),
+    )
+    p_cols[3].button(
+        "⛔ 매수·보유불가", key="bl_pre_hold", use_container_width=True,
+        on_click=_apply_bl_preset, args=("전체 (50%+100%)", "⛔ 매수·보유불가 포함만", [], ""),
+    )
+    p_cols[4].button(
+        "⚠️ 환기·경고·위험", key="bl_pre_warn", use_container_width=True,
+        on_click=_apply_bl_preset, args=("전체 (50%+100%)", "전체", _find_labels(["투자환기", "투자경고", "투자위험", "단기과열"]), ""),
+    )
+    p_cols[5].button(
+        "📊 3년연속적자", key="bl_pre_loss", use_container_width=True,
+        on_click=_apply_bl_preset, args=("전체 (50%+100%)", "전체", _find_labels(["3년연속"]), ""),
+    )
+
+    f_r1_c1, f_r1_c2, f_r1_c3 = st.columns([1.4, 1.3, 1.8])
+    prod_filter = f_r1_c1.selectbox(
+        "상품군 구분",
+        [
+            "전체 (50%+100%)",
+            "50% 일반상품 등재",
+            "100% 집중상품 등재",
+            "50%·100% 모두 등재",
+            "50%(일반) 전용",
+            "100%(집중) 전용",
+        ],
+        key="bl_exp_prod",
+    )
+    hold_filter = f_r1_c2.selectbox(
+        "제한 유형",
+        ["전체", "⛔ 매수·보유불가 포함만", "🚫 매수불가만 (보유불가 제외)"],
+        key="bl_exp_hold",
+    )
+    kw_filter = f_r1_c3.text_input(
+        "종목명 · 종목코드 · 사유 키워드 검색",
+        key="bl_exp_kw",
+        placeholder="예: 오스코텍, 000040, 바이오, 감자, 합병",
+    )
+
+    f_r2_c1, f_r2_c2, f_r2_c3 = st.columns([2.6, 1.1, 1.1])
+    selected_reason_labels = f_r2_c1.multiselect(
+        "사유별 다중 선택 (복수 선택 가능)",
+        options=all_reason_labels,
+        key="bl_exp_reasons",
+        placeholder="예: 관리종목, 시가총액미달, 액면가미달, 시스템 제한 (매수,보유불가) ...",
+    )
+    reason_logic = f_r2_c2.radio(
+        "복수 사유 조건",
+        ["OR (하나라도 포함)", "AND (모두 포함)"],
+        key="bl_exp_logic",
+        horizontal=False,
+    )
+    only_individual_stocks = f_r2_c3.checkbox(
+        "개별주식만 보기\n(ETF·ETN·스팩·리츠 제외)",
+        key="bl_exp_only_stock",
+    )
+
+    mask = pd.Series(True, index=full_df.index)
+
+    if prod_filter == "50% 일반상품 등재":
+        mask &= full_df["_in_50"]
+    elif prod_filter == "100% 집중상품 등재":
+        mask &= full_df["_in_100"]
+    elif prod_filter == "50%·100% 모두 등재":
+        mask &= (full_df["_in_50"] & full_df["_in_100"])
+    elif prod_filter == "50%(일반) 전용":
+        mask &= (full_df["_in_50"] & (~full_df["_in_100"]))
+    elif prod_filter == "100%(집중) 전용":
+        mask &= ((~full_df["_in_50"]) & full_df["_in_100"])
+
+    if hold_filter == "⛔ 매수·보유불가 포함만":
+        mask &= full_df["_hold_blocked"]
+    elif hold_filter == "🚫 매수불가만 (보유불가 제외)":
+        mask &= (~full_df["_hold_blocked"])
+
+    if only_individual_stocks:
+        mask &= (~full_df["_is_non_stock"])
+
+    selected_reasons = [label_to_reason[lbl] for lbl in selected_reason_labels if lbl in label_to_reason]
+    if selected_reasons:
+        sel_set = set(selected_reasons)
+        if reason_logic.startswith("AND"):
+            mask &= full_df["_reasons_set"].apply(lambda rs: sel_set.issubset(rs))
+        else:
+            mask &= full_df["_reasons_set"].apply(lambda rs: bool(rs & sel_set))
+
+    kw_clean = str(kw_filter or "").strip()
+    if kw_clean:
+        tokens = [t.strip().upper() for t in re.split(r"[\s,]+", kw_clean) if t.strip()]
+        for tok in tokens:
+            mask &= full_df["_search_blob"].str.contains(re.escape(tok), na=False)
+
+    filtered_df = full_df.loc[mask].reset_index(drop=True)
+
+    filter_desc_parts = [f"상품:{prod_filter}"]
+    if hold_filter != "전체":
+        filter_desc_parts.append(f"유형:{hold_filter}")
+    if selected_reasons:
+        op_s = "AND" if reason_logic.startswith("AND") else "OR"
+        filter_desc_parts.append(f"사유({op_s}):{', '.join(selected_reasons[:4])}" + (" 외" if len(selected_reasons) > 4 else ""))
+    if kw_clean:
+        filter_desc_parts.append(f"검색어:{kw_clean}")
+    if only_individual_stocks:
+        filter_desc_parts.append("개별주식만")
+    filter_summary_text = " | ".join(filter_desc_parts)
+
+    res_c1, res_c2, res_c3 = st.columns([2.6, 1.2, 1.0])
+    res_c1.markdown(
+        f"**🔎 검색 결과: `{len(filtered_df):,}종목`** / 전체 `{stats['total_unique']:,}종목`  "
+        f"<span style='font-size:0.82rem; opacity:0.78;'>({html.escape(filter_summary_text)})</span>",
+        unsafe_allow_html=True,
+    )
+
+    date_slug = re.sub(r"[^0-9]", "", str(bl_data.get("base_date", ""))) or datetime.datetime.now().strftime("%Y%m%d")
+    xlsx_bytes, exp_ext, exp_mime = export_blacklist_excel_bytes(filtered_df, bl_data, filter_summary_text)
+    res_c2.download_button(
+        label=f"📥 엑셀(.{exp_ext}) 내보내기 ({len(filtered_df):,}건)",
+        data=xlsx_bytes,
+        file_name=f"블랙리스트_조회결과_{date_slug}_{len(filtered_df)}종목.{exp_ext}",
+        mime=exp_mime,
+        type="primary",
+        use_container_width=True,
+        disabled=filtered_df.empty,
+        key="bl_download_xlsx_btn",
+    )
+    display_cols = [
+        "종목코드", "종목명", "등재상품구분", "제한유형",
+        "제한사유수", "50%(일반) 사유", "100%(집중) 사유", "통합제한사유",
+    ]
+    csv_bytes = filtered_df[display_cols].to_csv(index=False).encode("utf-8-sig") if not filtered_df.empty else b""
+    res_c3.download_button(
+        label="📄 CSV 내보내기",
+        data=csv_bytes,
+        file_name=f"블랙리스트_조회결과_{date_slug}_{len(filtered_df)}종목.csv",
+        mime="text/csv",
+        use_container_width=True,
+        disabled=filtered_df.empty,
+        key="bl_download_csv_btn",
+    )
+
+    bl_sub1, bl_sub2 = st.tabs([
+        f"📋 검색 결과 종목표 ({len(filtered_df):,}종목)",
+        f"📊 사유별 집계 현황 ({len(reason_options)}개 사유)",
+    ])
+
+    with bl_sub1:
+        if not filtered_df.empty:
+            st.dataframe(
+                filtered_df[display_cols],
+                use_container_width=True,
+                hide_index=True,
+                height=500,
+                column_config={
+                    "종목코드": st.column_config.TextColumn("종목코드", width="small"),
+                    "종목명": st.column_config.TextColumn("종목명", width="medium"),
+                    "등재상품구분": st.column_config.TextColumn("등재상품구분", width="small"),
+                    "제한유형": st.column_config.TextColumn("제한유형", width="small"),
+                    "제한사유수": st.column_config.NumberColumn("사유수", format="%d건", width="small"),
+                    "50%(일반) 사유": st.column_config.TextColumn("50%(일반) 사유", width="large"),
+                    "100%(집중) 사유": st.column_config.TextColumn("100%(집중) 사유", width="large"),
+                    "통합제한사유": st.column_config.TextColumn("통합제한사유", width="large"),
+                },
+            )
+
+            st.markdown("**🔍 검색 결과 종목 → 실시간 RMS 심사로 바로 불러오기**")
+            jump_df = filtered_df.head(300)
+            jump_labels = [f"{r.종목명} ({r.종목코드}) — {r.등재상품구분}" for r in jump_df.itertuples(index=False)]
+            jc1, jc2 = st.columns([3.5, 1.3])
+            chosen_jump = jc1.selectbox(
+                "심사할 종목 선택 (최대 상위 300건 표시 — 검색어로 좁혀서 선택 가능)",
+                jump_labels,
+                key="bl_jump_stock_select",
+                label_visibility="collapsed",
+            )
+            if chosen_jump:
+                j_idx = jump_labels.index(chosen_jump)
+                j_row = jump_df.iloc[j_idx]
+
+                def _on_jump_to_rms(nm, cd):
+                    _commit_search_query(nm, code_hint=cd)
+                    st.session_state["bl_jump_notice"] = f"{nm} ({cd})"
+
+                jc2.button(
+                    "🚀 선택한 종목 심사 준비",
+                    type="primary",
+                    use_container_width=True,
+                    key="bl_jump_to_rms_btn",
+                    on_click=_on_jump_to_rms,
+                    args=(j_row["종목명"], j_row["종목코드"]),
+                )
+            if st.session_state.get("bl_jump_notice"):
+                st.success(
+                    f"✅ **[{st.session_state['bl_jump_notice']}]** 조회가 준비되었습니다. "
+                    f"상단의 **`🛡️ 종목별 실시간 RMS 심사`** 탭을 클릭하면 바로 상세 심사 결과를 확인할 수 있습니다."
+                )
+        else:
+            st.info("선택한 조건에 해당하는 블랙리스트 종목이 없습니다. 필터를 완화하거나 '🔄 전체 초기화'를 눌러보세요.")
+
+    with bl_sub2:
+        agg_mode = st.radio(
+            "집계 대상",
+            [f"현재 필터 결과 기준 ({len(filtered_df):,}종목)", f"전체 블랙리스트 기준 ({stats['total_unique']:,}종목)"],
+            horizontal=True,
+            key="bl_agg_scope_radio",
+        )
+        sum_df = build_filtered_reason_summary(filtered_df) if agg_mode.startswith("현재 필터") else bundle["reason_summary_df"]
+        if not sum_df.empty:
+            sc1, sc2 = st.columns([1.25, 1.0])
+            with sc1:
+                st.dataframe(
+                    sum_df,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "제한사유": st.column_config.TextColumn("제한사유", width="large"),
+                        "전체 고유종목수": st.column_config.NumberColumn("전체 고유종목수", format="%d종목"),
+                        "50%(일반) 종목수": st.column_config.NumberColumn("50%(일반)", format="%d종목"),
+                        "100%(집중) 종목수": st.column_config.NumberColumn("100%(집중)", format="%d종목"),
+                        "비중(%)": st.column_config.NumberColumn("비중(%)", format="%.1f%%"),
+                    },
+                )
+            with sc2:
+                top_chart_df = sum_df.head(12).iloc[::-1]
+                fig_bl = go.Figure()
+                fig_bl.add_trace(go.Bar(
+                    y=top_chart_df["제한사유"],
+                    x=top_chart_df["50%(일반) 종목수"],
+                    name="50%(일반)",
+                    orientation="h",
+                    marker_color="#3B82F6",
+                ))
+                fig_bl.add_trace(go.Bar(
+                    y=top_chart_df["제한사유"],
+                    x=top_chart_df["100%(집중) 종목수"],
+                    name="100%(집중)",
+                    orientation="h",
+                    marker_color="#EF4444",
+                ))
+                fig_bl.update_layout(
+                    title="주요 제한사유별 등재 종목 수 (상위 12개)",
+                    barmode="group",
+                    height=max(320, len(top_chart_df) * 32 + 90),
+                    margin=dict(l=10, r=20, t=42, b=20),
+                    paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="rgba(0,0,0,0)",
+                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                )
+                st.plotly_chart(fig_bl, use_container_width=True, theme="streamlit")
+        else:
+            st.info("집계할 블랙리스트 사유 데이터가 없습니다.")
 
 
 # ==============================================================================
@@ -4535,32 +5214,6 @@ try:
 except Exception:
     _form_kwargs = {"clear_on_submit": False}
 
-# [모바일·PC 통합 상단 검색바] 종목명/코드 입력 후 Enter 또는 버튼 클릭 시 1회 즉시 조회
-with st.form("top_mobile_search_form", **_form_kwargs):
-    ms_c1, ms_c2 = st.columns([3.8, 1.2])
-    ms_c1.text_input(
-        "종목명 또는 6자리 종목코드 검색",
-        key="top_search_input",
-        placeholder="종목명 또는 6자리 코드 입력 후 Enter (예: 삼성전자, 오스코텍, 경남제약)",
-        label_visibility="collapsed",
-    )
-    ms_c2.form_submit_button(
-        "🔍 종목 조회",
-        type="primary",
-        use_container_width=True,
-        on_click=_on_top_form_submit,
-    )
-
-recent_bar_slot = st.container()
-
-st.markdown(
-    '<div class="quick-search-hint">💡 <b>빠른 조회:</b> 위 검색창에 종목명·코드를 입력하고 <b>Enter</b>를 누르면 바로 조회됩니다. 상세 심사 조건은 왼쪽 상단 <b>&gt;</b> 메뉴에서 조정할 수 있습니다.</div>',
-    unsafe_allow_html=True,
-)
-
-dart_alert_slot = st.container()
-perf_badge_slot = st.container()
-
 with st.sidebar:
     st.header("⚙️ 심사 조건 및 API 설정")
     dart_api_key = st.text_input("Open DART 인증키 (40자리)", value=DEFAULT_DART_KEY, type="password")
@@ -4678,654 +5331,692 @@ with st.sidebar:
         on_click=_on_clear_cache_click,
     )
 
-query_input = st.session_state["active_query"]
 
-candidates = search_stock_candidates(query_input, name_to_code, code_to_name, code_hint=st.session_state.get("active_code_hint", ""))
-if not candidates:
-    with recent_bar_slot:
-        rec_list = st.session_state.get("recent_stocks", [])[:10]
-        if rec_list:
-            st.markdown(
-                f'<div class="recent-stocks-label">🕘 최근 검색종목 ({len(rec_list)}/10)</div><div class="recent-stocks-marker"></div>',
-                unsafe_allow_html=True,
-            )
-            r_cols = st.columns(len(rec_list))
-            for i_r, r_item in enumerate(rec_list):
-                r_cols[i_r].button(
-                    r_item["name"],
-                    key=f"recent_stock_fail_{i_r}_{r_item['code']}",
-                    on_click=_on_select_recent_stock,
-                    args=(r_item["name"], r_item["code"]),
+# ==============================================================================
+# 최상위 대시보드 탭: ① 종목별 실시간 RMS 심사  |  ② 블랙리스트 전체 조회
+# ==============================================================================
+_bl_tab_cnt = len(set((bl_data.get('map_50') or {}).keys()) | set((bl_data.get('map_100') or {}).keys())) if bl_data.get('loaded') else 0
+_bl_tab_label = f"🚫 블랙리스트 전체 조회 ({_bl_tab_cnt:,}종목 · {bl_data['base_date']})" if bl_data.get('loaded') else "🚫 블랙리스트 전체 조회"
+main_tab_rms, main_tab_bl = st.tabs(["🛡️ 종목별 실시간 RMS 심사", _bl_tab_label])
+
+with main_tab_rms:
+    # [모바일·PC 통합 상단 검색바] 종목명/코드 입력 후 Enter 또는 버튼 클릭 시 1회 즉시 조회
+    with st.form("top_mobile_search_form", **_form_kwargs):
+        ms_c1, ms_c2 = st.columns([3.8, 1.2])
+        ms_c1.text_input(
+            "종목명 또는 6자리 종목코드 검색",
+            key="top_search_input",
+            placeholder="종목명 또는 6자리 코드 입력 후 Enter (예: 삼성전자, 오스코텍, 경남제약)",
+            label_visibility="collapsed",
+        )
+        ms_c2.form_submit_button(
+            "🔍 종목 조회",
+            type="primary",
+            use_container_width=True,
+            on_click=_on_top_form_submit,
+        )
+
+    recent_bar_slot = st.container()
+
+    st.markdown(
+        '<div class="quick-search-hint">💡 <b>빠른 조회:</b> 위 검색창에 종목명·코드를 입력하고 <b>Enter</b>를 누르면 바로 조회됩니다. 상세 심사 조건은 왼쪽 상단 <b>&gt;</b> 메뉴에서 조정할 수 있습니다.</div>',
+        unsafe_allow_html=True,
+    )
+
+    dart_alert_slot = st.container()
+    perf_badge_slot = st.container()
+
+
+    query_input = st.session_state["active_query"]
+
+    candidates = search_stock_candidates(query_input, name_to_code, code_to_name, code_hint=st.session_state.get("active_code_hint", ""))
+    if not candidates:
+        with recent_bar_slot:
+            rec_list = st.session_state.get("recent_stocks", [])[:10]
+            if rec_list:
+                st.markdown(
+                    f'<div class="recent-stocks-label">🕘 최근 검색종목 ({len(rec_list)}/10)</div><div class="recent-stocks-marker"></div>',
+                    unsafe_allow_html=True,
                 )
-    st.error(f"'{query_input}'에 해당하는 국내 상장종목을 찾지 못했습니다.")
-    st.stop()
-
-if len(candidates) > 1:
-    opt_labels = [f"{c['name']} ({c['code']}) {c['market']}".strip() for c in candidates]
-    code_hint = st.session_state.get("active_code_hint", "")
-    default_idx = next(
-        (i for i, c in enumerate(candidates) if code_hint and c["code"] == code_hint),
-        next(
-            (i for i, c in enumerate(candidates) if c["name"].strip().upper() == query_input.strip().upper() or c["code"] == query_input.strip()),
-            0,
-        ),
-    )
-    chosen_label = st.selectbox(
-        "동일/유사 검색결과 선택:",
-        opt_labels,
-        index=default_idx,
-        key=f"cand_select_{query_input}_{code_hint}",
-    )
-    selected = candidates[opt_labels.index(chosen_label)]
-else:
-    selected = candidates[0]
-
-target_code = selected["code"]
-corp_code = code_to_corp.get(target_code, "")
-initial_stock_name = selected["name"] if selected["name"] and not selected["name"].isdigit() else code_to_name.get(target_code, selected["name"])
-
-t_fetch_start = time.perf_counter()
-
-_n_cached, _ = ttl_cache_get(("naver_all", str(target_code)), 300)
-_d_cached, _ = ttl_cache_get(("dart_all", str(target_code), str(corp_code), str(dart_api_key or "").strip()[:12], str(corp_map_err)), 600)
-_news_cached, _ = ttl_cache_get(("issue_news", str(target_code), str(initial_stock_name), int(news_lookback_days), str(custom_news_keywords or "").strip(), bool(fast_news_mode)), 300)
-all_from_cache = _n_cached and _d_cached and _news_cached
-
-def _timed_call(fn, *args):
-    ts0 = time.perf_counter()
-    res_v = fn(*args)
-    return res_v, (time.perf_counter() - ts0)
-
-with st.spinner(f"⚡ [{initial_stock_name} ({target_code})] 네이버증권 · Open DART · 중요이슈 기사 초고속 병렬 조회 중..."):
-    with ThreadPoolExecutor(max_workers=3) as top_pool:
-        fut_naver = top_pool.submit(_timed_call, fetch_naver_all, target_code)
-        fut_dart = top_pool.submit(_timed_call, fetch_dart_all, target_code, corp_code, dart_api_key, corp_map_err)
-        fut_news = top_pool.submit(
-            _timed_call,
-            fetch_issue_news,
-            target_code,
-            initial_stock_name,
-            news_lookback_days,
-            custom_news_keywords,
-            fast_news_mode,
-        )
-        naver_raw, dt_naver = fut_naver.result()
-        dart, dt_dart = fut_dart.result()
-        news_data, dt_news = fut_news.result()
-        naver = dict(naver_raw)
-
-    if not naver["종목명"]:
-        naver["종목명"] = initial_stock_name or selected["name"]
-    if not naver["시장구분"] and selected["market"]:
-        naver["시장구분"] = "코스닥" if "KOSDAQ" in selected["market"].upper() or "코스닥" in selected["market"] else "코스피"
-
-    if (not initial_stock_name or initial_stock_name.isdigit()) and naver["종목명"] and not naver["종목명"].isdigit():
-        news_data, dt_news2 = _timed_call(
-            fetch_issue_news,
-            target_code,
-            naver["종목명"],
-            lookback_days=news_lookback_days,
-            custom_keywords=custom_news_keywords,
-            fast_mode=fast_news_mode,
-        )
-        dt_news += dt_news2
-
-    if pd.isna(naver["상장주식수"]) and dart.get("dart_ok"):
-        dart_sh = fetch_dart_shares_fallback(target_code, corp_code, dart_api_key)
-        if pd.notna(dart_sh):
-            naver["상장주식수"] = dart_sh
-            compute_prev_market_cap(naver)
-            if naver["전일시가총액_산출기준"] == "전일종가×상장주식수":
-                naver["전일시가총액_산출기준"] = "전일종가×DART발행주식수"
-            if pd.notna(naver["5일평균거래량"]) and naver["상장주식수"] > 0:
-                naver["월환산거래회전율_pct"] = round(((naver["5일평균거래량"] * 20.0) / naver["상장주식수"]) * 100.0, 2)
-
-    st.session_state["recent_stocks"] = update_recent_stocks(
-        st.session_state.get("recent_stocks", []),
-        target_code,
-        naver["종목명"] or selected["name"],
-        max_items=10,
-    )
-
-    rms_params = {
-        "product_type": product_type,
-        "loan_amount_eok": loan_amount_eok,
-        "collateral_qty": collateral_qty,
-        "is_special_lock": is_special_lock,
-        "multi_account_over_3eok": multi_account_over_3eok,
-        "single_acct_not_allowed": single_acct_not_allowed,
-        "is_theme": is_theme,
-        "has_overdue": has_overdue,
-        "withdraw_ratio_pct": withdraw_ratio_pct,
-        "post_single_stock_pct": post_single_stock_pct,
-        "post_blocked_pct": post_blocked_pct,
-    }
-    bl_info = lookup_stock_in_blacklist(bl_data, target_code, naver["종목명"] or selected["name"])
-    krx_cls = evaluate_krx_classification(naver, dart, news_data, rms_params)
-    rms = evaluate_integrated_rms(naver, dart, rms_params, news_data=news_data, krx_cls=krx_cls, bl_info=bl_info)
-
-fetch_elapsed = time.perf_counter() - t_fetch_start
-
-with perf_badge_slot:
-    if all_from_cache:
-        st.caption(f"⚡ 조회 완료: **{fetch_elapsed:.2f}초** (캐시 즉시응답) | 기준시각: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+                r_cols = st.columns(len(rec_list))
+                for i_r, r_item in enumerate(rec_list):
+                    r_cols[i_r].button(
+                        r_item["name"],
+                        key=f"recent_stock_fail_{i_r}_{r_item['code']}",
+                        on_click=_on_select_recent_stock,
+                        args=(r_item["name"], r_item["code"]),
+                    )
+        st.error(f"'{query_input}'에 해당하는 국내 상장종목을 찾지 못했습니다.")
     else:
-        mode_tag = "초고속 병렬" if fast_news_mode else "실시간 병렬"
-        st.caption(
-            f"⚡ 조회 완료: **{fetch_elapsed:.2f}초** ({mode_tag} · 네이버 {dt_naver:.2f}s / DART {dt_dart:.2f}s / 뉴스 {dt_news:.2f}s) | "
-            f"기준시각: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-        )
+        if len(candidates) > 1:
+            opt_labels = [f"{c['name']} ({c['code']}) {c['market']}".strip() for c in candidates]
+            code_hint = st.session_state.get("active_code_hint", "")
+            default_idx = next(
+                (i for i, c in enumerate(candidates) if code_hint and c["code"] == code_hint),
+                next(
+                    (i for i, c in enumerate(candidates) if c["name"].strip().upper() == query_input.strip().upper() or c["code"] == query_input.strip()),
+                    0,
+                ),
+            )
+            chosen_label = st.selectbox(
+                "동일/유사 검색결과 선택:",
+                opt_labels,
+                index=default_idx,
+                key=f"cand_select_{query_input}_{code_hint}",
+            )
+            selected = candidates[opt_labels.index(chosen_label)]
+        else:
+            selected = candidates[0]
 
-with recent_bar_slot:
-    rec_list = st.session_state.get("recent_stocks", [])[:10]
-    if rec_list:
+        target_code = selected["code"]
+        corp_code = code_to_corp.get(target_code, "")
+        initial_stock_name = selected["name"] if selected["name"] and not selected["name"].isdigit() else code_to_name.get(target_code, selected["name"])
+
+        t_fetch_start = time.perf_counter()
+
+        _n_cached, _ = ttl_cache_get(("naver_all", str(target_code)), 300)
+        _d_cached, _ = ttl_cache_get(("dart_all", str(target_code), str(corp_code), str(dart_api_key or "").strip()[:12], str(corp_map_err)), 600)
+        _news_cached, _ = ttl_cache_get(("issue_news", str(target_code), str(initial_stock_name), int(news_lookback_days), str(custom_news_keywords or "").strip(), bool(fast_news_mode)), 300)
+        all_from_cache = _n_cached and _d_cached and _news_cached
+
+        def _timed_call(fn, *args):
+            ts0 = time.perf_counter()
+            res_v = fn(*args)
+            return res_v, (time.perf_counter() - ts0)
+
+        with st.spinner(f"⚡ [{initial_stock_name} ({target_code})] 네이버증권 · Open DART · 중요이슈 기사 초고속 병렬 조회 중..."):
+            with ThreadPoolExecutor(max_workers=3) as top_pool:
+                fut_naver = top_pool.submit(_timed_call, fetch_naver_all, target_code)
+                fut_dart = top_pool.submit(_timed_call, fetch_dart_all, target_code, corp_code, dart_api_key, corp_map_err)
+                fut_news = top_pool.submit(
+                    _timed_call,
+                    fetch_issue_news,
+                    target_code,
+                    initial_stock_name,
+                    news_lookback_days,
+                    custom_news_keywords,
+                    fast_news_mode,
+                )
+                naver_raw, dt_naver = fut_naver.result()
+                dart, dt_dart = fut_dart.result()
+                news_data, dt_news = fut_news.result()
+                naver = dict(naver_raw)
+
+            if not naver["종목명"]:
+                naver["종목명"] = initial_stock_name or selected["name"]
+            if not naver["시장구분"] and selected["market"]:
+                naver["시장구분"] = "코스닥" if "KOSDAQ" in selected["market"].upper() or "코스닥" in selected["market"] else "코스피"
+
+            if (not initial_stock_name or initial_stock_name.isdigit()) and naver["종목명"] and not naver["종목명"].isdigit():
+                news_data, dt_news2 = _timed_call(
+                    fetch_issue_news,
+                    target_code,
+                    naver["종목명"],
+                    lookback_days=news_lookback_days,
+                    custom_keywords=custom_news_keywords,
+                    fast_mode=fast_news_mode,
+                )
+                dt_news += dt_news2
+
+            if pd.isna(naver["상장주식수"]) and dart.get("dart_ok"):
+                dart_sh = fetch_dart_shares_fallback(target_code, corp_code, dart_api_key)
+                if pd.notna(dart_sh):
+                    naver["상장주식수"] = dart_sh
+                    compute_prev_market_cap(naver)
+                    if naver["전일시가총액_산출기준"] == "전일종가×상장주식수":
+                        naver["전일시가총액_산출기준"] = "전일종가×DART발행주식수"
+                    if pd.notna(naver["5일평균거래량"]) and naver["상장주식수"] > 0:
+                        naver["월환산거래회전율_pct"] = round(((naver["5일평균거래량"] * 20.0) / naver["상장주식수"]) * 100.0, 2)
+
+            st.session_state["recent_stocks"] = update_recent_stocks(
+                st.session_state.get("recent_stocks", []),
+                target_code,
+                naver["종목명"] or selected["name"],
+                max_items=10,
+            )
+
+            rms_params = {
+                "product_type": product_type,
+                "loan_amount_eok": loan_amount_eok,
+                "collateral_qty": collateral_qty,
+                "is_special_lock": is_special_lock,
+                "multi_account_over_3eok": multi_account_over_3eok,
+                "single_acct_not_allowed": single_acct_not_allowed,
+                "is_theme": is_theme,
+                "has_overdue": has_overdue,
+                "withdraw_ratio_pct": withdraw_ratio_pct,
+                "post_single_stock_pct": post_single_stock_pct,
+                "post_blocked_pct": post_blocked_pct,
+            }
+            bl_info = lookup_stock_in_blacklist(bl_data, target_code, naver["종목명"] or selected["name"])
+            krx_cls = evaluate_krx_classification(naver, dart, news_data, rms_params)
+            rms = evaluate_integrated_rms(naver, dart, rms_params, news_data=news_data, krx_cls=krx_cls, bl_info=bl_info)
+
+        fetch_elapsed = time.perf_counter() - t_fetch_start
+
+        with perf_badge_slot:
+            if all_from_cache:
+                st.caption(f"⚡ 조회 완료: **{fetch_elapsed:.2f}초** (캐시 즉시응답) | 기준시각: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+            else:
+                mode_tag = "초고속 병렬" if fast_news_mode else "실시간 병렬"
+                st.caption(
+                    f"⚡ 조회 완료: **{fetch_elapsed:.2f}초** ({mode_tag} · 네이버 {dt_naver:.2f}s / DART {dt_dart:.2f}s / 뉴스 {dt_news:.2f}s) | "
+                    f"기준시각: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+                )
+
+        with recent_bar_slot:
+            rec_list = st.session_state.get("recent_stocks", [])[:10]
+            if rec_list:
+                st.markdown(
+                    f'<div class="recent-stocks-label">🕘 최근 검색종목 ({len(rec_list)}/10)</div><div class="recent-stocks-marker"></div>',
+                    unsafe_allow_html=True,
+                )
+                r_cols = st.columns(len(rec_list))
+                for i_r, r_item in enumerate(rec_list):
+                    is_cur = (r_item["code"] == target_code)
+                    btn_type = "primary" if is_cur else "secondary"
+                    r_cols[i_r].button(
+                        r_item["name"],
+                        key=f"recent_stock_{i_r}_{r_item['code']}",
+                        type=btn_type,
+                        on_click=_on_select_recent_stock,
+                        args=(r_item["name"], r_item["code"]),
+                    )
+
+        if not dart.get("dart_ok", False):
+            dart_err_reason = sanitize_error_msg(dart.get("dart_error_reason") or "Open DART 공시·재무 데이터를 조회하지 못했습니다.")
+            popup_sig = f"{target_code}|{dart_err_reason}"
+            with dart_alert_slot:
+                da_c1, da_c2 = st.columns([4.2, 1.0])
+                da_c1.error(f"⚠️ **Open DART 미조회 알림:** {dart_err_reason}")
+                reopen_popup = da_c2.button("🔔 알림 팝업 보기", key="reopen_dart_popup_btn", use_container_width=True)
+            if reopen_popup or st.session_state.get("last_dart_popup_sig") != popup_sig:
+                st.session_state["last_dart_popup_sig"] = popup_sig
+                try:
+                    st.toast(f"⚠️ Open DART 미조회: {naver['종목명']} ({target_code})", icon="⚠️")
+                except Exception:
+                    pass
+                show_dart_alert_popup(naver["종목명"], target_code, dart_err_reason)
+
+        # ==============================================================================
+        # 상단 블랙리스트 현황 배너 (기준일 · 50%/100% 등재여부 및 제한사유 즉시 표기)
+        # ==============================================================================
         st.markdown(
-            f'<div class="recent-stocks-label">🕘 최근 검색종목 ({len(rec_list)}/10)</div><div class="recent-stocks-marker"></div>',
+            render_blacklist_top_banner_html(bl_info, naver["종목명"], target_code, product_type),
             unsafe_allow_html=True,
         )
-        r_cols = st.columns(len(rec_list))
-        for i_r, r_item in enumerate(rec_list):
-            is_cur = (r_item["code"] == target_code)
-            btn_type = "primary" if is_cur else "secondary"
-            r_cols[i_r].button(
-                r_item["name"],
-                key=f"recent_stock_{i_r}_{r_item['code']}",
-                type=btn_type,
-                on_click=_on_select_recent_stock,
-                args=(r_item["name"], r_item["code"]),
-            )
 
-if not dart.get("dart_ok", False):
-    dart_err_reason = sanitize_error_msg(dart.get("dart_error_reason") or "Open DART 공시·재무 데이터를 조회하지 못했습니다.")
-    popup_sig = f"{target_code}|{dart_err_reason}"
-    with dart_alert_slot:
-        da_c1, da_c2 = st.columns([4.2, 1.0])
-        da_c1.error(f"⚠️ **Open DART 미조회 알림:** {dart_err_reason}")
-        reopen_popup = da_c2.button("🔔 알림 팝업 보기", key="reopen_dart_popup_btn", use_container_width=True)
-    if reopen_popup or st.session_state.get("last_dart_popup_sig") != popup_sig:
-        st.session_state["last_dart_popup_sig"] = popup_sig
-        try:
-            st.toast(f"⚠️ Open DART 미조회: {naver['종목명']} ({target_code})", icon="⚠️")
-        except Exception:
-            pass
-        show_dart_alert_popup(naver["종목명"], target_code, dart_err_reason)
+        # ==============================================================================
+        # 상단 통합 RMS 최종 판정 배너
+        # ==============================================================================
+        box_cls = f"verdict-{rms['level']}"
+        pill_cls = "pill-red" if rms["level"] == "reject" else ("pill-amber" if rms["level"] == "caution" else "pill-green")
+        alert_pills = "".join([f' &nbsp;<span class="pill-red">🚨 {b}</span>' for b in naver["네이버상태배지"]])
+        if bl_info.get("loaded"):
+            if bl_info["status_key"] == "both":
+                alert_pills += f' &nbsp;<span class="pill-red">🚫 블랙리스트(50%·100% · {bl_info["base_date"]})</span>'
+            elif bl_info["status_key"] == "only_50":
+                alert_pills += f' &nbsp;<span class="pill-amber">🟠 블랙리스트(50%전용 · {bl_info["base_date"]})</span>'
+            elif bl_info["status_key"] == "only_100":
+                alert_pills += f' &nbsp;<span class="pill-amber">🟠 블랙리스트(100%전용 · {bl_info["base_date"]})</span>'
+            else:
+                alert_pills += f' &nbsp;<span class="pill-green">✅ 블랙리스트 미등재({bl_info["base_date"]})</span>' 
+        if not dart.get("dart_ok", False):
+            alert_pills += ' &nbsp;<span class="pill-amber">⚠️ Open DART 미조회</span>'
+        if dart["감사의견_2연속미달"]:
+            alert_pills += ' &nbsp;<span class="pill-red">⛔ 2연속 감사의견 미달 (즉시상폐 요건)</span>'
+        if rms["delist_2027_fail"]:
+            alert_pills += ' &nbsp;<span class="pill-amber">⚠️ 2027 상폐강화요건 미달 예정</span>'
+        if rms["parallel_review_risk"]:
+            alert_pills += ' &nbsp;<span class="pill-red">⚡ 형식·실질 병행심사 위험</span>'
+        if news_data["high_risk_cnt"] > 0:
+            alert_pills += f' &nbsp;<span class="pill-red">📰 고위험 기사 {news_data["high_risk_cnt"]}건 (횡령·압수수색·상폐 등)</span>'
+        elif news_data["cat_counts"].get("임상시험·바이오·인허가", 0) > 0:
+            alert_pills += f' &nbsp;<span class="pill-purple">🧬 임상·인허가 기사 {news_data["cat_counts"]["임상시험·바이오·인허가"]}건</span>'
 
-# ==============================================================================
-# 상단 블랙리스트 현황 배너 (기준일 · 50%/100% 등재여부 및 제한사유 즉시 표기)
-# ==============================================================================
-st.markdown(
-    render_blacklist_top_banner_html(bl_info, naver["종목명"], target_code, product_type),
-    unsafe_allow_html=True,
-)
-
-# ==============================================================================
-# 상단 통합 RMS 최종 판정 배너
-# ==============================================================================
-box_cls = f"verdict-{rms['level']}"
-pill_cls = "pill-red" if rms["level"] == "reject" else ("pill-amber" if rms["level"] == "caution" else "pill-green")
-alert_pills = "".join([f' &nbsp;<span class="pill-red">🚨 {b}</span>' for b in naver["네이버상태배지"]])
-if bl_info.get("loaded"):
-    if bl_info["status_key"] == "both":
-        alert_pills += f' &nbsp;<span class="pill-red">🚫 블랙리스트(50%·100% · {bl_info["base_date"]})</span>'
-    elif bl_info["status_key"] == "only_50":
-        alert_pills += f' &nbsp;<span class="pill-amber">🟠 블랙리스트(50%전용 · {bl_info["base_date"]})</span>'
-    elif bl_info["status_key"] == "only_100":
-        alert_pills += f' &nbsp;<span class="pill-amber">🟠 블랙리스트(100%전용 · {bl_info["base_date"]})</span>'
-    else:
-        alert_pills += f' &nbsp;<span class="pill-green">✅ 블랙리스트 미등재({bl_info["base_date"]})</span>' 
-if not dart.get("dart_ok", False):
-    alert_pills += ' &nbsp;<span class="pill-amber">⚠️ Open DART 미조회</span>'
-if dart["감사의견_2연속미달"]:
-    alert_pills += ' &nbsp;<span class="pill-red">⛔ 2연속 감사의견 미달 (즉시상폐 요건)</span>'
-if rms["delist_2027_fail"]:
-    alert_pills += ' &nbsp;<span class="pill-amber">⚠️ 2027 상폐강화요건 미달 예정</span>'
-if rms["parallel_review_risk"]:
-    alert_pills += ' &nbsp;<span class="pill-red">⚡ 형식·실질 병행심사 위험</span>'
-if news_data["high_risk_cnt"] > 0:
-    alert_pills += f' &nbsp;<span class="pill-red">📰 고위험 기사 {news_data["high_risk_cnt"]}건 (횡령·압수수색·상폐 등)</span>'
-elif news_data["cat_counts"].get("임상시험·바이오·인허가", 0) > 0:
-    alert_pills += f' &nbsp;<span class="pill-purple">🧬 임상·인허가 기사 {news_data["cat_counts"]["임상시험·바이오·인허가"]}건</span>'
-
-st.markdown(f"""
-<div class="{box_cls}">
-    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-        <div>
-            <span class="verdict-title">{naver['종목명']}</span>
-            <span class="verdict-meta">({target_code} · {rms['market']} · {naver['업종']})</span>
-            {alert_pills}
+        st.markdown(f"""
+        <div class="{box_cls}">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                <div>
+                    <span class="verdict-title">{naver['종목명']}</span>
+                    <span class="verdict-meta">({target_code} · {rms['market']} · {naver['업종']})</span>
+                    {alert_pills}
+                </div>
+                <div><span class="{pill_cls}" style="font-size:0.95rem; padding:6px 14px;">최종 판정: {rms['verdict']}</span></div>
+            </div>
+            <div class="verdict-sub">
+                <b>KRX 거래소 분류:</b> {krx_cls['krx_grade']} &nbsp;|&nbsp;
+                <b>1단계 절대불가:</b> {len(rms['absolute_fails'])}건 &nbsp;|&nbsp;
+                <b>3단계 담당자판단:</b> {len(rms['mgr_fails'])}/{len(rms['mgr_checks'])}건 &nbsp;|&nbsp;
+                <b>상폐 스트레스테스트(2026~2029):</b> {"전 단계 충족" if not rms['delist_future_fail_years'] else ", ".join(rms['delist_future_fail_years']) + "년 미달 위험"} &nbsp;|&nbsp;
+                <b>중요이슈 기사({news_lookback_days}일):</b> {news_data['total_issue_cnt']}건 (고위험 {news_data['high_risk_cnt']}건)
+            </div>
         </div>
-        <div><span class="{pill_cls}" style="font-size:0.95rem; padding:6px 14px;">최종 판정: {rms['verdict']}</span></div>
-    </div>
-    <div class="verdict-sub">
-        <b>KRX 거래소 분류:</b> {krx_cls['krx_grade']} &nbsp;|&nbsp;
-        <b>1단계 절대불가:</b> {len(rms['absolute_fails'])}건 &nbsp;|&nbsp;
-        <b>3단계 담당자판단:</b> {len(rms['mgr_fails'])}/{len(rms['mgr_checks'])}건 &nbsp;|&nbsp;
-        <b>상폐 스트레스테스트(2026~2029):</b> {"전 단계 충족" if not rms['delist_future_fail_years'] else ", ".join(rms['delist_future_fail_years']) + "년 미달 위험"} &nbsp;|&nbsp;
-        <b>중요이슈 기사({news_lookback_days}일):</b> {news_data['total_issue_cnt']}건 (고위험 {news_data['high_risk_cnt']}건)
-    </div>
-</div>
-""", unsafe_allow_html=True)
+        """, unsafe_allow_html=True)
 
-# ==============================================================================
-# SECTION 1 & 2: 기본정보 · 시세 · 거래량 · 밸류에이션 (화면 크기 자동 폰트 조절)
-# ==============================================================================
-st.markdown('<div class="sec-hdr">1~2. 종목 기본정보 · 시세 · 5일 거래량/대금 · 밸류에이션 (네이버증권 실시간)</div>', unsafe_allow_html=True)
+        # ==============================================================================
+        # SECTION 1 & 2: 기본정보 · 시세 · 거래량 · 밸류에이션 (화면 크기 자동 폰트 조절)
+        # ==============================================================================
+        st.markdown('<div class="sec-hdr">1~2. 종목 기본정보 · 시세 · 5일 거래량/대금 · 밸류에이션 (네이버증권 실시간)</div>', unsafe_allow_html=True)
 
-basic_kpi_cards = [
-    {"label": "전일종가", "value": fmt_num(naver["전일종가"], "원")},
-    {"label": "전일 시가총액", "value": fmt_num(naver["전일시가총액_억원"], "억원", 1), "sub": f"기준: {naver['전일시가총액_산출기준'] or '-'}"},
-    {"label": "5일 평균거래량", "value": fmt_num(naver["5일평균거래량"], "주")},
-    {"label": "5일 평균거래대금", "value": fmt_num(naver["5일평균거래대금_억원"], "억원", 1)},
-    {"label": "PER", "value": fmt_num(naver["PER"], "배", 2)},
-    {"label": "FWD PER (12M)", "value": fmt_num(naver["FWD_PER_12M"], "배", 2)},
-]
-st.markdown(render_kpi_cards_html(basic_kpi_cards, grid_class="kpi-grid-basic"), unsafe_allow_html=True)
+        basic_kpi_cards = [
+            {"label": "전일종가", "value": fmt_num(naver["전일종가"], "원")},
+            {"label": "전일 시가총액", "value": fmt_num(naver["전일시가총액_억원"], "억원", 1), "sub": f"기준: {naver['전일시가총액_산출기준'] or '-'}"},
+            {"label": "5일 평균거래량", "value": fmt_num(naver["5일평균거래량"], "주")},
+            {"label": "5일 평균거래대금", "value": fmt_num(naver["5일평균거래대금_억원"], "억원", 1)},
+            {"label": "PER", "value": fmt_num(naver["PER"], "배", 2)},
+            {"label": "FWD PER (12M)", "value": fmt_num(naver["FWD_PER_12M"], "배", 2)},
+        ]
+        st.markdown(render_kpi_cards_html(basic_kpi_cards, grid_class="kpi-grid-basic"), unsafe_allow_html=True)
 
-basic_kv_items = [
-    ("종목코드", naver["종목코드"]),
-    ("종목명", naver["종목명"]),
-    ("시장", rms["market"]),
-    ("업종", naver["업종"]),
-    ("전일 시가총액(억원)", fmt_num(naver["전일시가총액_억원"], "", 1)),
-    ("전일종가(원)", fmt_num(naver["전일종가"])),
-    ("상장주식수(주)", fmt_num(naver["상장주식수"])),
-    ("액면가(원)", fmt_num(naver["액면가"])),
-    ("5일평균거래량(주)", fmt_num(naver["5일평균거래량"])),
-    ("전일거래대금(억원)", fmt_num(naver["전일거래대금_억원"], "", 1)),
-    ("PER(배)", fmt_num(naver["PER"], "", 2)),
-    ("FWD PER 12M(배)", fmt_num(naver["FWD_PER_12M"], "", 2)),
-]
-st.markdown(render_kv_grid_html(basic_kv_items), unsafe_allow_html=True)
+        basic_kv_items = [
+            ("종목코드", naver["종목코드"]),
+            ("종목명", naver["종목명"]),
+            ("시장", rms["market"]),
+            ("업종", naver["업종"]),
+            ("전일 시가총액(억원)", fmt_num(naver["전일시가총액_억원"], "", 1)),
+            ("전일종가(원)", fmt_num(naver["전일종가"])),
+            ("상장주식수(주)", fmt_num(naver["상장주식수"])),
+            ("액면가(원)", fmt_num(naver["액면가"])),
+            ("5일평균거래량(주)", fmt_num(naver["5일평균거래량"])),
+            ("전일거래대금(억원)", fmt_num(naver["전일거래대금_억원"], "", 1)),
+            ("PER(배)", fmt_num(naver["PER"], "", 2)),
+            ("FWD PER 12M(배)", fmt_num(naver["FWD_PER_12M"], "", 2)),
+        ]
+        st.markdown(render_kv_grid_html(basic_kv_items), unsafe_allow_html=True)
 
-# ==============================================================================
-# SECTION 2.5 (UPGRADED): 한국거래소(KRX) 관리종목 편입 · 상장폐지 실질심사 분류기준
-# ==============================================================================
-st.markdown(
-    f'<div class="sec-hdr">🏛️ [거래소 분류기준] 한국거래소(KRX) 관리종목 편입 · 상장폐지 실질심사 심사기준 ({krx_cls["market"]})</div>',
-    unsafe_allow_html=True,
-)
-
-hy_val_num = dart.get("반기_자본잠식률")
-hy_accent = "reject" if (pd.notna(hy_val_num) and hy_val_num >= 50.0) else ("caution" if (pd.notna(hy_val_num) and hy_val_num >= 10.0) else "")
-krx_kpi_cards = [
-    {
-        "label": "KRX 거래소 종합 분류",
-        "value": krx_cls["krx_grade"],
-        "is_text": True,
-        "wide": True,
-        "accent": krx_cls["krx_level"],
-    },
-    {
-        "label": "관리종목 편입 기준 저촉",
-        "value": f"{krx_cls['mgmt_red_cnt']}건",
-        "delta": f"경계 {krx_cls['mgmt_warn_cnt']}건" if krx_cls["mgmt_warn_cnt"] else "경계 없음",
-        "delta_kind": "warn" if krx_cls["mgmt_warn_cnt"] else "ok",
-        "accent": "reject" if krx_cls["mgmt_red_cnt"] > 0 else ("caution" if krx_cls["mgmt_warn_cnt"] > 0 else ""),
-    },
-    {
-        "label": "상폐 실질심사 사유 저촉",
-        "value": f"{krx_cls['subst_red_cnt']}건",
-        "delta": f"주의 {krx_cls['subst_warn_cnt']}건" if krx_cls["subst_warn_cnt"] else "주의 없음",
-        "delta_kind": "warn" if krx_cls["subst_warn_cnt"] else "ok",
-        "accent": "reject" if krx_cls["subst_red_cnt"] > 0 else ("caution" if krx_cls["subst_warn_cnt"] > 0 else ""),
-    },
-    {
-        "label": "반기 자본잠식률 (2026신설)",
-        "value": fmt_num(hy_val_num, "%", 1),
-        "sub": f"기준: {dart.get('반기_기준시점') or '미조회'}",
-        "accent": hy_accent,
-    },
-]
-st.markdown(render_kpi_cards_html(krx_kpi_cards, grid_class="kpi-grid-krx"), unsafe_allow_html=True)
-
-krx_filter_mode = st.radio(
-    "분류기준 표시 필터",
-    ["전체 항목 보기", "🔴/🟠 위험·경계 항목만 보기"],
-    horizontal=True,
-    label_visibility="collapsed",
-)
-
-kt1, kt2, kt3, kt4 = st.tabs([
-    f"📌 ① 관리종목 편입 기준 ({krx_cls['reg_mgmt']} · 저촉 {krx_cls['mgmt_red_cnt']}건)",
-    f"⚖️ ② 상장폐지 실질심사 기준 ({krx_cls['reg_subst']} · 저촉 {krx_cls['subst_red_cnt']}건)",
-    "📉 ③ 2026~2029 시총·매출 단계별 스트레스테스트",
-    "⏱️ ④ 상폐 심의단계·개선기간·병행심사 절차",
-])
-
-with kt1:
-    st.caption(
-        f"※ 근거: {krx_cls['reg_mgmt']} + 2026년 상장폐지 개혁방안(동전주 1,000원↓, 2026 하반기 시총기준 코스피 300억/코스닥 200억, 반기 자본잠식, 벌점 10점↑) 반영"
-    )
-    mdf = krx_cls["mgmt_df"]
-    if "위험" in krx_filter_mode:
-        mdf = mdf[mdf["판정"].str.startswith(("🔴", "🟠"))]
-    if not mdf.empty:
-        st.markdown(render_responsive_status_table(mdf, "판정"), unsafe_allow_html=True)
-    else:
-        st.success(f"{krx_cls['reg_mgmt']} 기준 위험·경계에 해당하는 관리종목 편입 사유가 없습니다.")
-
-with kt2:
-    st.caption(
-        f"※ 근거: {krx_cls['reg_subst']} + 2025.07/2026.05 상장규정 개정(감사의견 미달 해소 시 실질심사, 반기 완전자본잠식, 1년 누적벌점 10점↑, 분할재상장 존속법인 심사) 반영"
-    )
-    sdf = krx_cls["subst_df"]
-    if "위험" in krx_filter_mode:
-        sdf = sdf[sdf["판정"].str.startswith(("🔴", "🟠"))]
-    if not sdf.empty:
-        st.markdown(render_responsive_status_table(sdf, "판정"), unsafe_allow_html=True)
-    else:
-        st.success(f"{krx_cls['reg_subst']} 기준 위험·주의에 해당하는 상장폐지 실질심사 사유가 없습니다.")
-
-with kt3:
-    st.markdown(f"**{rms['market']} 시가총액 · 매출액 단계별 상향 기준 대조표 (2026.1.1~2029.1.1)**")
-    st.markdown(render_responsive_status_table(pd.DataFrame(rms["delist_matrix"]), "단계별 종합"), unsafe_allow_html=True)
-    st.caption("※ 전일 시가총액(전일종가×상장주식수) 기준 판정 | 2027년부터 시가총액 완충장치(코스피 1,000억↑ / 코스닥 600억↑) 충족 시 매출액 요건 면제 적용")
-
-with kt4:
-    proc = PROCEDURE_RULES[rms["market"]]
-    st.markdown(f"**강화된 비재무·절차 효율화 점검 ({rms['market']} 기준)**")
-    proc_df = pd.DataFrame([
-        {"점검 항목": "2회 연속 감사의견 미달 (이의신청 불가 즉시상폐)", "현재 상태": "⛔ 해당 (즉시상폐)" if dart["감사의견_2연속미달"] else ("⚠️ 1회 미달/해소주의" if (dart["감사의견_비적정"] or dart["감사의견_해소후실질심사주의"]) else "✅ 정상")},
-        {"점검 항목": "형식·실질 중복 병행심사 리스크 ('25.3월 시행)", "현재 상태": "🚨 병행심사 위험" if rms["parallel_review_risk"] else "✅ 해당없음"},
-        {"점검 항목": "분할재상장 존속법인 심사 이력 ('25.7월 코스피 확대)", "현재 상태": f"⚠️ 공시 {len(dart['분할재상장이력'])}건" if dart["분할재상장이력"] else "✅ 해당없음"},
-        {"점검 항목": "형식(이의신청) 심의단계 · 최대개선기간", "현재 상태": f"{proc['형식_심의']} / {proc['형식_개선']}"},
-        {"점검 항목": "실질심사 심의단계 · 최대개선기간", "현재 상태": f"{proc['실질_심의']} / {proc['실질_개선']}"},
-        {"점검 항목": "상장폐지 후 비상장거래 지원 ('26.1월 시행)", "현재 상태": "K-OTC 상장폐지기업부 6개월 거래지원 연계"},
-    ])
-    st.markdown(render_responsive_status_table(proc_df, "현재 상태"), unsafe_allow_html=True)
-
-# ==============================================================================
-# SECTION 3: 5년간 재무제표 (연간 / 분기별 / 차트)
-# ==============================================================================
-st.markdown('<div class="sec-hdr">3. 5년간 재무제표 (연간 · 분기별) — 매출 · 영업이익 · 세전손익 · 순이익 · 부채/유보/자본잠식률</div>', unsafe_allow_html=True)
-
-def build_annual_display(fin_dart, fin_naver):
-    target_rows = [
-        "매출액", "영업이익", "법인세차감전손익", "당기순이익",
-        "자본총계", "자본금", "부채비율(%)", "유보율(%)", "자본잠식률(%)"
-    ]
-    if not fin_dart.empty:
-        df_out = fin_dart.copy()
-        if not fin_naver.empty and "유보율" in fin_naver.index:
-            reserve_row = {}
-            for col in df_out.columns:
-                yr4 = str(col)[:4]
-                matched = [nc for nc in fin_naver.columns if str(nc).startswith(yr4) and "(E)" not in str(nc)]
-                reserve_row[col] = fin_naver.loc["유보율", matched[0]] if matched else np.nan
-            df_out.loc["유보율(%)"] = pd.Series(reserve_row)
-        else:
-            df_out.loc["유보율(%)"] = np.nan
-        return df_out.loc[[r for r in target_rows if r in df_out.index]]
-
-    if not fin_naver.empty:
-        df_n = fin_naver.rename(index={"부채비율": "부채비율(%)", "유보율": "유보율(%)"})
-        return df_n.loc[[r for r in ["매출액", "영업이익", "당기순이익", "부채비율(%)", "유보율(%)"] if r in df_n.index]]
-    return pd.DataFrame()
-
-
-def build_quarter_display(fin_naver):
-    if fin_naver.empty:
-        return pd.DataFrame()
-    df_q = fin_naver.rename(index={"부채비율": "부채비율(%)", "유보율": "유보율(%)"})
-    return df_q.loc[[r for r in ["매출액", "영업이익", "당기순이익", "부채비율(%)", "유보율(%)"] if r in df_q.index]]
-
-
-fin_annual_view = build_annual_display(dart["fin_5y_df"], naver["annual_df"])
-fin_quarter_view = build_quarter_display(naver["quarter_df"])
-
-tab_y, tab_q, tab_c = st.tabs(["📅 연간 5개년 재무제표 (DART+네이버)", "🗓️ 분기별 재무제표 (네이버증권)", "📈 실적 추이 차트"])
-
-with tab_y:
-    if not fin_annual_view.empty:
-        st.caption("※ 단위: 금액(억원), 비율(%) | 법인세차감전손익·자본총계·자본금·자본잠식률은 DART 사업보고서 정밀 추출")
-        st.dataframe(fin_annual_view.style.format("{:,.1f}", na_rep="-"), use_container_width=True)
-    else:
-        st.info("연간 재무제표 데이터가 없습니다.")
-
-with tab_q:
-    if not fin_quarter_view.empty:
-        st.caption("※ 단위: 금액(억원), 비율(%) | 출처: 네이버증권 분기 재무정보")
-        st.dataframe(fin_quarter_view.style.format("{:,.1f}", na_rep="-"), use_container_width=True)
-    else:
-        st.info("분기별 재무제표 데이터가 없습니다.")
-
-with tab_c:
-    if not fin_annual_view.empty and "매출액" in fin_annual_view.index:
-        fig = go.Figure()
-        x_cols = list(fin_annual_view.columns)
-        fig.add_trace(go.Bar(name="매출액(억)", x=x_cols, y=fin_annual_view.loc["매출액"], marker_color="#3B82F6"))
-        if "영업이익" in fin_annual_view.index:
-            fig.add_trace(go.Bar(name="영업이익(억)", x=x_cols, y=fin_annual_view.loc["영업이익"], marker_color="#10B981"))
-        if "당기순이익" in fin_annual_view.index:
-            fig.add_trace(go.Scatter(name="당기순이익(억)", x=x_cols, y=fin_annual_view.loc["당기순이익"], mode="lines+markers", line=dict(color="#EF4444", width=2.5)))
-        fig.update_layout(
-            title=f"{naver['종목명']} 최근 5개년 실적 추이 (억원)",
-            barmode="group", height=330, margin=dict(l=20, r=20, t=42, b=20),
-            paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        # ==============================================================================
+        # SECTION 2.5 (UPGRADED): 한국거래소(KRX) 관리종목 편입 · 상장폐지 실질심사 분류기준
+        # ==============================================================================
+        st.markdown(
+            f'<div class="sec-hdr">🏛️ [거래소 분류기준] 한국거래소(KRX) 관리종목 편입 · 상장폐지 실질심사 심사기준 ({krx_cls["market"]})</div>',
+            unsafe_allow_html=True,
         )
-        st.plotly_chart(fig, use_container_width=True, theme="streamlit")
-    else:
-        st.info("차트 표시용 재무 데이터가 부족합니다.")
 
-# ==============================================================================
-# SECTION 4: 주요 공시 현황
-# ==============================================================================
-st.markdown('<div class="sec-hdr">4. 주요 공시 리스크 현황 (Open DART 실시간 파싱)</div>', unsafe_allow_html=True)
-
-st.dataframe(pd.DataFrame([{
-    "감사의견 (연속성포함)": dart["감사의견"],
-    "관리종목 여부": dart["관리종목여부"],
-    "투자환기 여부": dart["투자환기여부"],
-    "상장폐지 위험": dart["상장폐지위험"],
-    "최대주주 변경(1년)": f"{dart['최대주주변경횟수_1년']}회",
-    "최대주주 담보공시(2년)": f"{len([x for x in dart['최대주주담보현황'] if x['유형']=='주식담보제공'])}건",
-    "전환사채(CB) 총액": f"{dart['cb_total_eok']:,.1f}억원 ({rms['cb_ratio']:.1f}%)",
-    "최근2년 벌점 (DART)": (
-        f"{len(dart['벌점공시목록_2년'])}건 (2년 누적 {dart['추정벌점합계']:.1f}점)"
-        if dart.get("dart_ok") else "Open DART 미조회"
-    ),
-    "최근2년 소송/횡령·배임": f"{len(dart['소송횡령배임목록_2년'])}건",
-}]), use_container_width=True, hide_index=True)
-
-ct1, ct2, ct3, ct4 = st.tabs([
-    f"💳 전환사채(CB) 발행내역 ({len(dart['cb_df'])}건)",
-    f"🏛️ 최대주주 담보·변경 ({len(dart['최대주주담보현황'])}건)",
-    f"⚖️ 최근 2년 벌점·불성실공시 ({len(dart['벌점공시목록_2년'])}건)",
-    f"🚨 소송·횡령·배임·상폐위험 ({len(dart['소송횡령배임목록_2년']) + len(dart['위험공시전체'])}건)",
-])
-
-with ct1:
-    if not dart["cb_df"].empty:
-        st.dataframe(
-            dart["cb_df"], use_container_width=True, hide_index=True,
-            column_config={
-                "공시링크": st.column_config.LinkColumn("DART 원문", display_text="공시보기"),
-                "발행규모(억원)": st.column_config.NumberColumn(format="%.2f"),
-                "전환가액(원)": st.column_config.NumberColumn(format="%d"),
-                "전환주식수(주)": st.column_config.NumberColumn(format="%d"),
-                "주식총수대비(%)": st.column_config.NumberColumn(format="%.2f%%"),
-            },
-        )
-    else:
-        st.success("최근 3년 내 만기 미도래 전환사채(CB) 발행 공시가 없습니다.")
-
-with ct2:
-    if dart["최대주주담보현황"]:
-        st.dataframe(
-            pd.DataFrame(dart["최대주주담보현황"]), use_container_width=True, hide_index=True,
-            column_config={"링크": st.column_config.LinkColumn("DART 원문", display_text="공시보기")},
-        )
-    else:
-        st.success("최근 2년 내 최대주주 변경 및 주식담보제공 관련 공시가 없습니다.")
-
-with ct3:
-    if dart["벌점공시목록_2년"]:
-        st.dataframe(
-            pd.DataFrame(dart["벌점공시목록_2년"]), use_container_width=True, hide_index=True,
-            column_config={"링크": st.column_config.LinkColumn("DART 원문", display_text="공시보기")},
-        )
-    else:
-        st.success("최근 2년 내 불성실공시법인 지정 및 벌점 공시가 없습니다.")
-
-with ct4:
-    sc1, sc2 = st.columns(2)
-    with sc1:
-        st.markdown("**소송 · 횡령 · 배임 공시 (최근 2년)**")
-        if dart["소송횡령배임목록_2년"]:
-            st.dataframe(
-                pd.DataFrame(dart["소송횡령배임목록_2년"]), use_container_width=True, hide_index=True,
-                column_config={"링크": st.column_config.LinkColumn("DART 원문", display_text="공시보기")},
-            )
-        else:
-            st.success("최근 2년 내 소송·횡령·배임 관련 공시가 없습니다.")
-    with sc2:
-        st.markdown("**감사의견·관리·환기·상폐 위험공시**")
-        if dart["위험공시전체"]:
-            st.dataframe(
-                pd.DataFrame(dart["위험공시전체"]), use_container_width=True, hide_index=True,
-                column_config={"링크": st.column_config.LinkColumn("DART 원문", display_text="공시보기")},
-            )
-        else:
-            st.success("감사의견 비적정·관리종목·상폐 위험 공시가 없습니다.")
-
-
-# ==============================================================================
-# SECTION 5: 주가변동 중요이슈 최근 기사 모니터링 (횡령·압수수색·소송·임상시험 등)
-# ==============================================================================
-st.markdown(
-    f'<div class="sec-hdr">5. 주가변동 중요이슈 최근 기사 모니터링 (최근 {news_lookback_days}일 · 네이버증권 + 구글뉴스 실시간)</div>',
-    unsafe_allow_html=True,
-)
-
-nm1, nm2, nm3, nm4, nm5 = st.columns(5)
-nm1.metric("전체 중요이슈 기사", f"{news_data['total_issue_cnt']}건")
-nm2.metric("🔴 횡령·배임·압수수색·수사", f"{news_data['cat_counts']['횡령·배임·압수수색·수사']}건")
-nm3.metric("🔴 상폐·관리·감사의견·회생", f"{news_data['cat_counts']['상폐·관리·감사의견·회생']}건")
-nm4.metric("🟠 소송·분쟁·제재·벌점", f"{news_data['cat_counts']['소송·분쟁·제재·벌점']}건")
-nm5.metric("🟣 임상시험·바이오·인허가", f"{news_data['cat_counts']['임상시험·바이오·인허가']}건")
-
-st.caption(
-    f"※ **조회종목 직접대상 기사 정밀필터 적용:** 스캔 {news_data['source_stats']['네이버증권'] + news_data['source_stats']['구글뉴스']}건 "
-    f"(네이버증권 {news_data['source_stats']['네이버증권']}건 + 구글뉴스 intitle {news_data['source_stats']['구글뉴스']}건) 중 "
-    f"**본문 단순언급·시황묶음·타사비교 {news_data.get('filtered_out_cnt', 0)}건 자동 제외** → "
-    f"직접대상 {len(news_data['all_news_df'])}건 (중요이슈 {news_data['total_issue_cnt']}건) 엄선"
-)
-
-issue_df = news_data["issue_df"]
-all_news_df = news_data["all_news_df"]
-
-high_legal_df = (
-    issue_df[issue_df["이슈유형"].str.contains("횡령|상폐|소송", na=False)]
-    if not issue_df.empty else issue_df
-)
-bio_clinical_df = (
-    issue_df[issue_df["이슈유형"].str.contains("임상시험", na=False)]
-    if not issue_df.empty else issue_df
-)
-
-nt1, nt2, nt3, nt4 = st.tabs([
-    f"🔥 중요이슈 기사 전체 ({len(issue_df)}건)",
-    f"🚨 횡령·압수수색·소송·상폐 ({len(high_legal_df)}건)",
-    f"🧬 임상시험·바이오·인허가 ({len(bio_clinical_df)}건)",
-    f"📰 최근 종목뉴스 전체 ({len(all_news_df)}건)",
-])
-
-news_col_cfg = {
-    "위험등급": st.column_config.TextColumn("위험등급", width="small"),
-    "대상구분": st.column_config.TextColumn("대상구분", width="small"),
-    "이슈유형": st.column_config.TextColumn("이슈유형", width="medium"),
-    "탐지키워드": st.column_config.TextColumn("탐지키워드", width="medium"),
-    "보도일": st.column_config.TextColumn("보도일시", width="small"),
-    "기사제목": st.column_config.TextColumn("기사제목", width="large"),
-    "언론사": st.column_config.TextColumn("언론사", width="small"),
-    "출처": st.column_config.TextColumn("출처", width="small"),
-    "원문링크": st.column_config.LinkColumn("기사원문", display_text="기사보기", width="small"),
-}
-
-with nt1:
-    if not issue_df.empty:
-        st.dataframe(style_status_rows(issue_df, "위험등급"), use_container_width=True, hide_index=True, column_config=news_col_cfg)
-    else:
-        st.success(f"최근 {news_lookback_days}일 내 횡령·압수수색·소송·임상·상폐 등 주요 변동성 이슈 기사가 탐지되지 않았습니다.")
-
-with nt2:
-    if not high_legal_df.empty:
-        st.dataframe(style_status_rows(high_legal_df, "위험등급"), use_container_width=True, hide_index=True, column_config=news_col_cfg)
-    else:
-        st.success(f"최근 {news_lookback_days}일 내 횡령·배임·압수수색·소송·상폐 관련 기사가 없습니다.")
-
-with nt3:
-    if not bio_clinical_df.empty:
-        st.dataframe(style_status_rows(bio_clinical_df, "위험등급"), use_container_width=True, hide_index=True, column_config=news_col_cfg)
-    else:
-        st.info(f"최근 {news_lookback_days}일 내 임상시험·FDA·식약처 인허가 관련 기사가 없습니다.")
-
-with nt4:
-    if not all_news_df.empty:
-        st.dataframe(style_status_rows(all_news_df, "위험등급"), use_container_width=True, hide_index=True, column_config=news_col_cfg)
-    else:
-        st.info("수집된 최근 종목 기사가 없습니다.")
-
-# ==============================================================================
-# SECTION 6: 스탁론 RMS 3단계 통합 검토의견 (절대불가 -> 허용요건 -> 담당자판단)
-# ==============================================================================
-st.markdown('<div class="sec-hdr">6. RMS 검토의견 (스탁론 리스크관리방안 3단계 심사표)</div>', unsafe_allow_html=True)
-
-s_tab1, s_tab2, s_tab3 = st.tabs([
-    f"① 절대불가요건 ({len(rms['absolute_fails'])}건 저촉)",
-    "② 허용요건 점검 (사후보고 X · 담보/인출)",
-    f"③ 담당자판단 ({len(rms['mgr_fails'])}/{len(rms['mgr_checks'])}건 · 3건↑불가)",
-])
-
-with s_tab1:
-    abs_view_df = pd.DataFrame([
-        {"절대불가 심사항목": k, "판정": "❌ 불가" if hit else "✅ 통과", "세부 확인내용": det}
-        for k, hit, det in rms["abs_checks"]
-    ])
-    st.dataframe(style_status_rows(abs_view_df, "판정"), use_container_width=True, hide_index=True)
-    if rms["p100_fails"]:
-        st.error("**100% 집중투자 상품 기준 미달:** " + " / ".join(rms["p100_fails"]))
-
-with s_tab2:
-    ac1, ac2 = st.columns(2)
-    with ac1:
-        st.markdown("**(1) 담보인정 / 추가매수 허용요건 (사후보고 X)**")
-        allow_view_df = pd.DataFrame([
-            {"구분": a[0], "판정": a[1], "상세 근거": a[2]} for a in rms["allow_checks"]
-        ])
-        st.dataframe(style_status_rows(allow_view_df, "판정"), use_container_width=True, hide_index=True)
-    with ac2:
-        st.markdown("**(2) 현금인출 허용요건 시뮬레이션 (사이드바 값 기준)**")
-        withdraw_view_df = pd.DataFrame([
+        hy_val_num = dart.get("반기_자본잠식률")
+        hy_accent = "reject" if (pd.notna(hy_val_num) and hy_val_num >= 50.0) else ("caution" if (pd.notna(hy_val_num) and hy_val_num >= 10.0) else "")
+        krx_kpi_cards = [
             {
-                "인출유형": "포트(최초잔고) 위반",
-                "판정": "✅ 허용 가능" if rms["withdraw_port_ok"] else "❌ 요건 미충족",
-                "기준": "인출액 10%↓ OR 인출후 한종목 70%↓ OR 시총 1조↑",
+                "label": "KRX 거래소 종합 분류",
+                "value": krx_cls["krx_grade"],
+                "is_text": True,
+                "wide": True,
+                "accent": krx_cls["krx_level"],
             },
             {
-                "인출유형": "종목위반 인출",
-                "판정": "✅ 허용 가능" if rms["withdraw_stock_ok"] else "❌ 요건 미충족",
-                "기준": "인출후 매수불가종목 50%↓ AND 절대불가 미해당",
+                "label": "관리종목 편입 기준 저촉",
+                "value": f"{krx_cls['mgmt_red_cnt']}건",
+                "delta": f"경계 {krx_cls['mgmt_warn_cnt']}건" if krx_cls["mgmt_warn_cnt"] else "경계 없음",
+                "delta_kind": "warn" if krx_cls["mgmt_warn_cnt"] else "ok",
+                "accent": "reject" if krx_cls["mgmt_red_cnt"] > 0 else ("caution" if krx_cls["mgmt_warn_cnt"] > 0 else ""),
             },
+            {
+                "label": "상폐 실질심사 사유 저촉",
+                "value": f"{krx_cls['subst_red_cnt']}건",
+                "delta": f"주의 {krx_cls['subst_warn_cnt']}건" if krx_cls["subst_warn_cnt"] else "주의 없음",
+                "delta_kind": "warn" if krx_cls["subst_warn_cnt"] else "ok",
+                "accent": "reject" if krx_cls["subst_red_cnt"] > 0 else ("caution" if krx_cls["subst_warn_cnt"] > 0 else ""),
+            },
+            {
+                "label": "반기 자본잠식률 (2026신설)",
+                "value": fmt_num(hy_val_num, "%", 1),
+                "sub": f"기준: {dart.get('반기_기준시점') or '미조회'}",
+                "accent": hy_accent,
+            },
+        ]
+        st.markdown(render_kpi_cards_html(krx_kpi_cards, grid_class="kpi-grid-krx"), unsafe_allow_html=True)
+
+        krx_filter_mode = st.radio(
+            "분류기준 표시 필터",
+            ["전체 항목 보기", "🔴/🟠 위험·경계 항목만 보기"],
+            horizontal=True,
+            label_visibility="collapsed",
+        )
+
+        kt1, kt2, kt3, kt4 = st.tabs([
+            f"📌 ① 관리종목 편입 기준 ({krx_cls['reg_mgmt']} · 저촉 {krx_cls['mgmt_red_cnt']}건)",
+            f"⚖️ ② 상장폐지 실질심사 기준 ({krx_cls['reg_subst']} · 저촉 {krx_cls['subst_red_cnt']}건)",
+            "📉 ③ 2026~2029 시총·매출 단계별 스트레스테스트",
+            "⏱️ ④ 상폐 심의단계·개선기간·병행심사 절차",
         ])
-        st.dataframe(style_status_rows(withdraw_view_df, "판정"), use_container_width=True, hide_index=True)
 
-with s_tab3:
-    mgr_view_df = pd.DataFrame([
-        {"담당자판단 요건 (6억 이내 · 3개↑ 동시해당 시 불가)": k, "해당여부": "⚠️ 해당" if hit else "✅ 정상"}
-        for k, hit in rms["mgr_checks"]
-    ])
-    st.dataframe(style_status_rows(mgr_view_df, "해당여부"), use_container_width=True, hide_index=True)
-    if rms["extra_warnings"]:
-        st.warning("**상폐제도 개선안 및 추가 모니터링 경보:**\n- " + "\n- ".join(rms["extra_warnings"]))
+        with kt1:
+            st.caption(
+                f"※ 근거: {krx_cls['reg_mgmt']} + 2026년 상장폐지 개혁방안(동전주 1,000원↓, 2026 하반기 시총기준 코스피 300억/코스닥 200억, 반기 자본잠식, 벌점 10점↑) 반영"
+            )
+            mdf = krx_cls["mgmt_df"]
+            if "위험" in krx_filter_mode:
+                mdf = mdf[mdf["판정"].str.startswith(("🔴", "🟠"))]
+            if not mdf.empty:
+                st.markdown(render_responsive_status_table(mdf, "판정"), unsafe_allow_html=True)
+            else:
+                st.success(f"{krx_cls['reg_mgmt']} 기준 위험·경계에 해당하는 관리종목 편입 사유가 없습니다.")
 
-st.markdown("**📝 최종 RMS 통합 검토의견서 (품의·결재 복사용)**")
-st.text_area("RMS 통합 검토의견서", value=rms["summary_text"], height=215, label_visibility="collapsed")
+        with kt2:
+            st.caption(
+                f"※ 근거: {krx_cls['reg_subst']} + 2025.07/2026.05 상장규정 개정(감사의견 미달 해소 시 실질심사, 반기 완전자본잠식, 1년 누적벌점 10점↑, 분할재상장 존속법인 심사) 반영"
+            )
+            sdf = krx_cls["subst_df"]
+            if "위험" in krx_filter_mode:
+                sdf = sdf[sdf["판정"].str.startswith(("🔴", "🟠"))]
+            if not sdf.empty:
+                st.markdown(render_responsive_status_table(sdf, "판정"), unsafe_allow_html=True)
+            else:
+                st.success(f"{krx_cls['reg_subst']} 기준 위험·주의에 해당하는 상장폐지 실질심사 사유가 없습니다.")
 
-with st.expander("📱 모바일 · 종목 바로가기 링크 공유 안내"):
-    encoded_nm = urllib.parse.quote(str(naver["종목명"]))
-    st.markdown(
-        f"- **현재 종목 바로가기 쿼리:** `?q={encoded_nm}` "
-        f"(대시보드 주소 뒤에 붙여서 카카오톡·메신저로 공유하면 모바일에서 바로 **`{naver['종목명']}`** 심사 화면이 열립니다)"
-    )
+        with kt3:
+            st.markdown(f"**{rms['market']} 시가총액 · 매출액 단계별 상향 기준 대조표 (2026.1.1~2029.1.1)**")
+            st.markdown(render_responsive_status_table(pd.DataFrame(rms["delist_matrix"]), "단계별 종합"), unsafe_allow_html=True)
+            st.caption("※ 전일 시가총액(전일종가×상장주식수) 기준 판정 | 2027년부터 시가총액 완충장치(코스피 1,000억↑ / 코스닥 600억↑) 충족 시 매출액 요건 면제 적용")
+
+        with kt4:
+            proc = PROCEDURE_RULES[rms["market"]]
+            st.markdown(f"**강화된 비재무·절차 효율화 점검 ({rms['market']} 기준)**")
+            proc_df = pd.DataFrame([
+                {"점검 항목": "2회 연속 감사의견 미달 (이의신청 불가 즉시상폐)", "현재 상태": "⛔ 해당 (즉시상폐)" if dart["감사의견_2연속미달"] else ("⚠️ 1회 미달/해소주의" if (dart["감사의견_비적정"] or dart["감사의견_해소후실질심사주의"]) else "✅ 정상")},
+                {"점검 항목": "형식·실질 중복 병행심사 리스크 ('25.3월 시행)", "현재 상태": "🚨 병행심사 위험" if rms["parallel_review_risk"] else "✅ 해당없음"},
+                {"점검 항목": "분할재상장 존속법인 심사 이력 ('25.7월 코스피 확대)", "현재 상태": f"⚠️ 공시 {len(dart['분할재상장이력'])}건" if dart["분할재상장이력"] else "✅ 해당없음"},
+                {"점검 항목": "형식(이의신청) 심의단계 · 최대개선기간", "현재 상태": f"{proc['형식_심의']} / {proc['형식_개선']}"},
+                {"점검 항목": "실질심사 심의단계 · 최대개선기간", "현재 상태": f"{proc['실질_심의']} / {proc['실질_개선']}"},
+                {"점검 항목": "상장폐지 후 비상장거래 지원 ('26.1월 시행)", "현재 상태": "K-OTC 상장폐지기업부 6개월 거래지원 연계"},
+            ])
+            st.markdown(render_responsive_status_table(proc_df, "현재 상태"), unsafe_allow_html=True)
+
+        # ==============================================================================
+        # SECTION 3: 5년간 재무제표 (연간 / 분기별 / 차트)
+        # ==============================================================================
+        st.markdown('<div class="sec-hdr">3. 5년간 재무제표 (연간 · 분기별) — 매출 · 영업이익 · 세전손익 · 순이익 · 부채/유보/자본잠식률</div>', unsafe_allow_html=True)
+
+        def build_annual_display(fin_dart, fin_naver):
+            target_rows = [
+                "매출액", "영업이익", "법인세차감전손익", "당기순이익",
+                "자본총계", "자본금", "부채비율(%)", "유보율(%)", "자본잠식률(%)"
+            ]
+            if not fin_dart.empty:
+                df_out = fin_dart.copy()
+                if not fin_naver.empty and "유보율" in fin_naver.index:
+                    reserve_row = {}
+                    for col in df_out.columns:
+                        yr4 = str(col)[:4]
+                        matched = [nc for nc in fin_naver.columns if str(nc).startswith(yr4) and "(E)" not in str(nc)]
+                        reserve_row[col] = fin_naver.loc["유보율", matched[0]] if matched else np.nan
+                    df_out.loc["유보율(%)"] = pd.Series(reserve_row)
+                else:
+                    df_out.loc["유보율(%)"] = np.nan
+                return df_out.loc[[r for r in target_rows if r in df_out.index]]
+
+            if not fin_naver.empty:
+                df_n = fin_naver.rename(index={"부채비율": "부채비율(%)", "유보율": "유보율(%)"})
+                return df_n.loc[[r for r in ["매출액", "영업이익", "당기순이익", "부채비율(%)", "유보율(%)"] if r in df_n.index]]
+            return pd.DataFrame()
+
+
+        def build_quarter_display(fin_naver):
+            if fin_naver.empty:
+                return pd.DataFrame()
+            df_q = fin_naver.rename(index={"부채비율": "부채비율(%)", "유보율": "유보율(%)"})
+            return df_q.loc[[r for r in ["매출액", "영업이익", "당기순이익", "부채비율(%)", "유보율(%)"] if r in df_q.index]]
+
+
+        fin_annual_view = build_annual_display(dart["fin_5y_df"], naver["annual_df"])
+        fin_quarter_view = build_quarter_display(naver["quarter_df"])
+
+        tab_y, tab_q, tab_c = st.tabs(["📅 연간 5개년 재무제표 (DART+네이버)", "🗓️ 분기별 재무제표 (네이버증권)", "📈 실적 추이 차트"])
+
+        with tab_y:
+            if not fin_annual_view.empty:
+                st.caption("※ 단위: 금액(억원), 비율(%) | 법인세차감전손익·자본총계·자본금·자본잠식률은 DART 사업보고서 정밀 추출")
+                st.dataframe(fin_annual_view.style.format("{:,.1f}", na_rep="-"), use_container_width=True)
+            else:
+                st.info("연간 재무제표 데이터가 없습니다.")
+
+        with tab_q:
+            if not fin_quarter_view.empty:
+                st.caption("※ 단위: 금액(억원), 비율(%) | 출처: 네이버증권 분기 재무정보")
+                st.dataframe(fin_quarter_view.style.format("{:,.1f}", na_rep="-"), use_container_width=True)
+            else:
+                st.info("분기별 재무제표 데이터가 없습니다.")
+
+        with tab_c:
+            if not fin_annual_view.empty and "매출액" in fin_annual_view.index:
+                fig = go.Figure()
+                x_cols = list(fin_annual_view.columns)
+                fig.add_trace(go.Bar(name="매출액(억)", x=x_cols, y=fin_annual_view.loc["매출액"], marker_color="#3B82F6"))
+                if "영업이익" in fin_annual_view.index:
+                    fig.add_trace(go.Bar(name="영업이익(억)", x=x_cols, y=fin_annual_view.loc["영업이익"], marker_color="#10B981"))
+                if "당기순이익" in fin_annual_view.index:
+                    fig.add_trace(go.Scatter(name="당기순이익(억)", x=x_cols, y=fin_annual_view.loc["당기순이익"], mode="lines+markers", line=dict(color="#EF4444", width=2.5)))
+                fig.update_layout(
+                    title=f"{naver['종목명']} 최근 5개년 실적 추이 (억원)",
+                    barmode="group", height=330, margin=dict(l=20, r=20, t=42, b=20),
+                    paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                )
+                st.plotly_chart(fig, use_container_width=True, theme="streamlit")
+            else:
+                st.info("차트 표시용 재무 데이터가 부족합니다.")
+
+        # ==============================================================================
+        # SECTION 4: 주요 공시 현황
+        # ==============================================================================
+        st.markdown('<div class="sec-hdr">4. 주요 공시 리스크 현황 (Open DART 실시간 파싱)</div>', unsafe_allow_html=True)
+
+        st.dataframe(pd.DataFrame([{
+            "감사의견 (연속성포함)": dart["감사의견"],
+            "관리종목 여부": dart["관리종목여부"],
+            "투자환기 여부": dart["투자환기여부"],
+            "상장폐지 위험": dart["상장폐지위험"],
+            "최대주주 변경(1년)": f"{dart['최대주주변경횟수_1년']}회",
+            "최대주주 담보공시(2년)": f"{len([x for x in dart['최대주주담보현황'] if x['유형']=='주식담보제공'])}건",
+            "전환사채(CB) 총액": f"{dart['cb_total_eok']:,.1f}억원 ({rms['cb_ratio']:.1f}%)",
+            "최근2년 벌점 (DART)": (
+                f"{len(dart['벌점공시목록_2년'])}건 (2년 누적 {dart['추정벌점합계']:.1f}점)"
+                if dart.get("dart_ok") else "Open DART 미조회"
+            ),
+            "최근2년 소송/횡령·배임": f"{len(dart['소송횡령배임목록_2년'])}건",
+        }]), use_container_width=True, hide_index=True)
+
+        ct1, ct2, ct3, ct4 = st.tabs([
+            f"💳 전환사채(CB) 발행내역 ({len(dart['cb_df'])}건)",
+            f"🏛️ 최대주주 담보·변경 ({len(dart['최대주주담보현황'])}건)",
+            f"⚖️ 최근 2년 벌점·불성실공시 ({len(dart['벌점공시목록_2년'])}건)",
+            f"🚨 소송·횡령·배임·상폐위험 ({len(dart['소송횡령배임목록_2년']) + len(dart['위험공시전체'])}건)",
+        ])
+
+        with ct1:
+            if not dart["cb_df"].empty:
+                st.dataframe(
+                    dart["cb_df"], use_container_width=True, hide_index=True,
+                    column_config={
+                        "공시링크": st.column_config.LinkColumn("DART 원문", display_text="공시보기"),
+                        "발행규모(억원)": st.column_config.NumberColumn(format="%.2f"),
+                        "전환가액(원)": st.column_config.NumberColumn(format="%d"),
+                        "전환주식수(주)": st.column_config.NumberColumn(format="%d"),
+                        "주식총수대비(%)": st.column_config.NumberColumn(format="%.2f%%"),
+                    },
+                )
+            else:
+                st.success("최근 3년 내 만기 미도래 전환사채(CB) 발행 공시가 없습니다.")
+
+        with ct2:
+            if dart["최대주주담보현황"]:
+                st.dataframe(
+                    pd.DataFrame(dart["최대주주담보현황"]), use_container_width=True, hide_index=True,
+                    column_config={"링크": st.column_config.LinkColumn("DART 원문", display_text="공시보기")},
+                )
+            else:
+                st.success("최근 2년 내 최대주주 변경 및 주식담보제공 관련 공시가 없습니다.")
+
+        with ct3:
+            if dart["벌점공시목록_2년"]:
+                st.dataframe(
+                    pd.DataFrame(dart["벌점공시목록_2년"]), use_container_width=True, hide_index=True,
+                    column_config={"링크": st.column_config.LinkColumn("DART 원문", display_text="공시보기")},
+                )
+            else:
+                st.success("최근 2년 내 불성실공시법인 지정 및 벌점 공시가 없습니다.")
+
+        with ct4:
+            sc1, sc2 = st.columns(2)
+            with sc1:
+                st.markdown("**소송 · 횡령 · 배임 공시 (최근 2년)**")
+                if dart["소송횡령배임목록_2년"]:
+                    st.dataframe(
+                        pd.DataFrame(dart["소송횡령배임목록_2년"]), use_container_width=True, hide_index=True,
+                        column_config={"링크": st.column_config.LinkColumn("DART 원문", display_text="공시보기")},
+                    )
+                else:
+                    st.success("최근 2년 내 소송·횡령·배임 관련 공시가 없습니다.")
+            with sc2:
+                st.markdown("**감사의견·관리·환기·상폐 위험공시**")
+                if dart["위험공시전체"]:
+                    st.dataframe(
+                        pd.DataFrame(dart["위험공시전체"]), use_container_width=True, hide_index=True,
+                        column_config={"링크": st.column_config.LinkColumn("DART 원문", display_text="공시보기")},
+                    )
+                else:
+                    st.success("감사의견 비적정·관리종목·상폐 위험 공시가 없습니다.")
+
+
+        # ==============================================================================
+        # SECTION 5: 주가변동 중요이슈 최근 기사 모니터링 (횡령·압수수색·소송·임상시험 등)
+        # ==============================================================================
+        st.markdown(
+            f'<div class="sec-hdr">5. 주가변동 중요이슈 최근 기사 모니터링 (최근 {news_lookback_days}일 · 네이버증권 + 구글뉴스 실시간)</div>',
+            unsafe_allow_html=True,
+        )
+
+        nm1, nm2, nm3, nm4, nm5 = st.columns(5)
+        nm1.metric("전체 중요이슈 기사", f"{news_data['total_issue_cnt']}건")
+        nm2.metric("🔴 횡령·배임·압수수색·수사", f"{news_data['cat_counts']['횡령·배임·압수수색·수사']}건")
+        nm3.metric("🔴 상폐·관리·감사의견·회생", f"{news_data['cat_counts']['상폐·관리·감사의견·회생']}건")
+        nm4.metric("🟠 소송·분쟁·제재·벌점", f"{news_data['cat_counts']['소송·분쟁·제재·벌점']}건")
+        nm5.metric("🟣 임상시험·바이오·인허가", f"{news_data['cat_counts']['임상시험·바이오·인허가']}건")
+
+        st.caption(
+            f"※ **조회종목 직접대상 기사 정밀필터 적용:** 스캔 {news_data['source_stats']['네이버증권'] + news_data['source_stats']['구글뉴스']}건 "
+            f"(네이버증권 {news_data['source_stats']['네이버증권']}건 + 구글뉴스 intitle {news_data['source_stats']['구글뉴스']}건) 중 "
+            f"**본문 단순언급·시황묶음·타사비교 {news_data.get('filtered_out_cnt', 0)}건 자동 제외** → "
+            f"직접대상 {len(news_data['all_news_df'])}건 (중요이슈 {news_data['total_issue_cnt']}건) 엄선"
+        )
+
+        issue_df = news_data["issue_df"]
+        all_news_df = news_data["all_news_df"]
+
+        high_legal_df = (
+            issue_df[issue_df["이슈유형"].str.contains("횡령|상폐|소송", na=False)]
+            if not issue_df.empty else issue_df
+        )
+        bio_clinical_df = (
+            issue_df[issue_df["이슈유형"].str.contains("임상시험", na=False)]
+            if not issue_df.empty else issue_df
+        )
+
+        nt1, nt2, nt3, nt4 = st.tabs([
+            f"🔥 중요이슈 기사 전체 ({len(issue_df)}건)",
+            f"🚨 횡령·압수수색·소송·상폐 ({len(high_legal_df)}건)",
+            f"🧬 임상시험·바이오·인허가 ({len(bio_clinical_df)}건)",
+            f"📰 최근 종목뉴스 전체 ({len(all_news_df)}건)",
+        ])
+
+        news_col_cfg = {
+            "위험등급": st.column_config.TextColumn("위험등급", width="small"),
+            "대상구분": st.column_config.TextColumn("대상구분", width="small"),
+            "이슈유형": st.column_config.TextColumn("이슈유형", width="medium"),
+            "탐지키워드": st.column_config.TextColumn("탐지키워드", width="medium"),
+            "보도일": st.column_config.TextColumn("보도일시", width="small"),
+            "기사제목": st.column_config.TextColumn("기사제목", width="large"),
+            "언론사": st.column_config.TextColumn("언론사", width="small"),
+            "출처": st.column_config.TextColumn("출처", width="small"),
+            "원문링크": st.column_config.LinkColumn("기사원문", display_text="기사보기", width="small"),
+        }
+
+        with nt1:
+            if not issue_df.empty:
+                st.dataframe(style_status_rows(issue_df, "위험등급"), use_container_width=True, hide_index=True, column_config=news_col_cfg)
+            else:
+                st.success(f"최근 {news_lookback_days}일 내 횡령·압수수색·소송·임상·상폐 등 주요 변동성 이슈 기사가 탐지되지 않았습니다.")
+
+        with nt2:
+            if not high_legal_df.empty:
+                st.dataframe(style_status_rows(high_legal_df, "위험등급"), use_container_width=True, hide_index=True, column_config=news_col_cfg)
+            else:
+                st.success(f"최근 {news_lookback_days}일 내 횡령·배임·압수수색·소송·상폐 관련 기사가 없습니다.")
+
+        with nt3:
+            if not bio_clinical_df.empty:
+                st.dataframe(style_status_rows(bio_clinical_df, "위험등급"), use_container_width=True, hide_index=True, column_config=news_col_cfg)
+            else:
+                st.info(f"최근 {news_lookback_days}일 내 임상시험·FDA·식약처 인허가 관련 기사가 없습니다.")
+
+        with nt4:
+            if not all_news_df.empty:
+                st.dataframe(style_status_rows(all_news_df, "위험등급"), use_container_width=True, hide_index=True, column_config=news_col_cfg)
+            else:
+                st.info("수집된 최근 종목 기사가 없습니다.")
+
+        # ==============================================================================
+        # SECTION 6: 스탁론 RMS 3단계 통합 검토의견 (절대불가 -> 허용요건 -> 담당자판단)
+        # ==============================================================================
+        st.markdown('<div class="sec-hdr">6. RMS 검토의견 (스탁론 리스크관리방안 3단계 심사표)</div>', unsafe_allow_html=True)
+
+        s_tab1, s_tab2, s_tab3 = st.tabs([
+            f"① 절대불가요건 ({len(rms['absolute_fails'])}건 저촉)",
+            "② 허용요건 점검 (사후보고 X · 담보/인출)",
+            f"③ 담당자판단 ({len(rms['mgr_fails'])}/{len(rms['mgr_checks'])}건 · 3건↑불가)",
+        ])
+
+        with s_tab1:
+            abs_view_df = pd.DataFrame([
+                {"절대불가 심사항목": k, "판정": "❌ 불가" if hit else "✅ 통과", "세부 확인내용": det}
+                for k, hit, det in rms["abs_checks"]
+            ])
+            st.dataframe(style_status_rows(abs_view_df, "판정"), use_container_width=True, hide_index=True)
+            if rms["p100_fails"]:
+                st.error("**100% 집중투자 상품 기준 미달:** " + " / ".join(rms["p100_fails"]))
+
+        with s_tab2:
+            ac1, ac2 = st.columns(2)
+            with ac1:
+                st.markdown("**(1) 담보인정 / 추가매수 허용요건 (사후보고 X)**")
+                allow_view_df = pd.DataFrame([
+                    {"구분": a[0], "판정": a[1], "상세 근거": a[2]} for a in rms["allow_checks"]
+                ])
+                st.dataframe(style_status_rows(allow_view_df, "판정"), use_container_width=True, hide_index=True)
+            with ac2:
+                st.markdown("**(2) 현금인출 허용요건 시뮬레이션 (사이드바 값 기준)**")
+                withdraw_view_df = pd.DataFrame([
+                    {
+                        "인출유형": "포트(최초잔고) 위반",
+                        "판정": "✅ 허용 가능" if rms["withdraw_port_ok"] else "❌ 요건 미충족",
+                        "기준": "인출액 10%↓ OR 인출후 한종목 70%↓ OR 시총 1조↑",
+                    },
+                    {
+                        "인출유형": "종목위반 인출",
+                        "판정": "✅ 허용 가능" if rms["withdraw_stock_ok"] else "❌ 요건 미충족",
+                        "기준": "인출후 매수불가종목 50%↓ AND 절대불가 미해당",
+                    },
+                ])
+                st.dataframe(style_status_rows(withdraw_view_df, "판정"), use_container_width=True, hide_index=True)
+
+        with s_tab3:
+            mgr_view_df = pd.DataFrame([
+                {"담당자판단 요건 (6억 이내 · 3개↑ 동시해당 시 불가)": k, "해당여부": "⚠️ 해당" if hit else "✅ 정상"}
+                for k, hit in rms["mgr_checks"]
+            ])
+            st.dataframe(style_status_rows(mgr_view_df, "해당여부"), use_container_width=True, hide_index=True)
+            if rms["extra_warnings"]:
+                st.warning("**상폐제도 개선안 및 추가 모니터링 경보:**\n- " + "\n- ".join(rms["extra_warnings"]))
+
+        st.markdown("**📝 최종 RMS 통합 검토의견서 (품의·결재 복사용)**")
+        st.text_area("RMS 통합 검토의견서", value=rms["summary_text"], height=215, label_visibility="collapsed")
+
+        with st.expander("📱 모바일 · 종목 바로가기 링크 공유 안내"):
+            encoded_nm = urllib.parse.quote(str(naver["종목명"]))
+            st.markdown(
+                f"- **현재 종목 바로가기 쿼리:** `?q={encoded_nm}` "
+                f"(대시보드 주소 뒤에 붙여서 카카오톡·메신저로 공유하면 모바일에서 바로 **`{naver['종목명']}`** 심사 화면이 열립니다)"
+            )
+
+with main_tab_bl:
+    render_blacklist_explorer_tab(bl_data)
