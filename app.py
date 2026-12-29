@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-스탁론 RMS 종목 리스크 실시간 심사 대시보드 v4.1 (블랙리스트 수동락·자동락 분류 · 네이버 실시간 시세 병합 엑셀 내보내기)
+스탁론 RMS 종목 리스크 실시간 심사 대시보드 v4.2 (종목 기본정보 조회시점 실시간 시세·등락률·실시간 시가총액 반영)
 - 반영 기준:
   1) [2025.01 관계기관 합동] 상장폐지 제도 개선방안 (2026~2029 시총/매출 단계별 상향, 2회 연속 감사의견 미달 즉시상폐,
      해소 시 실질심사, 분할재상장 존속법인 심사, 형식·실질 병행심사 및 개선기간/심의단계 축소)
@@ -312,6 +312,41 @@ st.markdown("""
         font-size: clamp(0.68rem, 0.64rem + 0.16vw, 0.76rem);
         font-weight: 600;
         background-color: rgba(34, 197, 94, 0.16);
+        color: var(--text-color);
+        width: fit-content;
+    }
+    .kpi-delta-up {
+        display: inline-block;
+        margin-top: 5px;
+        padding: 2px 8px;
+        border-radius: 10px;
+        font-size: clamp(0.69rem, 0.65rem + 0.18vw, 0.79rem);
+        font-weight: 800;
+        background-color: #FEE2E2;
+        color: #B91C1C !important;
+        border: 1px solid #FCA5A5;
+        width: fit-content;
+    }
+    .kpi-delta-down {
+        display: inline-block;
+        margin-top: 5px;
+        padding: 2px 8px;
+        border-radius: 10px;
+        font-size: clamp(0.69rem, 0.65rem + 0.18vw, 0.79rem);
+        font-weight: 800;
+        background-color: #DBEAFE;
+        color: #1D4ED8 !important;
+        border: 1px solid #93C5FD;
+        width: fit-content;
+    }
+    .kpi-delta-flat {
+        display: inline-block;
+        margin-top: 5px;
+        padding: 2px 8px;
+        border-radius: 10px;
+        font-size: clamp(0.69rem, 0.65rem + 0.18vw, 0.79rem);
+        font-weight: 700;
+        background-color: rgba(148, 163, 184, 0.22);
         color: var(--text-color);
         width: fit-content;
     }
@@ -1011,15 +1046,29 @@ def decode_naver_html(resp):
 
 
 def compute_prev_market_cap(info):
-    """전일 시가총액(억원) 3단계 산출: 1) 전일종가×상장주식수  2) 현재시총×(전일종가/현재가)  3) 네이버시총"""
+    """실시간 시가총액(조회시점) 및 전일 시가총액(억원) 동시 산출"""
     prev_close = info.get("전일종가", np.nan)
     cur_price = info.get("현재가", np.nan)
     shares = info.get("상장주식수", np.nan)
     cur_mcap = info.get("현재시가총액_억원", np.nan)
+    sh_src = str(info.get("상장주식수_출처") or "")
+    sh_label = "DART발행주식수" if sh_src == "DART" else "상장주식수"
 
+    # 1) 조회시점 실시간 시가총액(억원) 산출
+    if pd.notna(cur_price) and cur_price > 0 and pd.notna(shares) and shares > 0:
+        info["실시간시가총액_억원"] = round((cur_price * shares) / 1e8, 1)
+        info["실시간시가총액_산출기준"] = f"현재가×{sh_label}"
+    elif pd.notna(cur_mcap) and cur_mcap > 0:
+        info["실시간시가총액_억원"] = round(cur_mcap, 1)
+        info["실시간시가총액_산출기준"] = "네이버 실시간 시가총액"
+    elif pd.notna(prev_close) and prev_close > 0 and pd.notna(shares) and shares > 0:
+        info["실시간시가총액_억원"] = round((prev_close * shares) / 1e8, 1)
+        info["실시간시가총액_산출기준"] = f"전일종가×{sh_label}(보조)"
+
+    # 2) 전일 시가총액(억원) 산출 (상폐·리스크 규정 점검용 유지)
     if pd.notna(prev_close) and prev_close > 0 and pd.notna(shares) and shares > 0:
         info["전일시가총액_억원"] = round((prev_close * shares) / 1e8, 1)
-        info["전일시가총액_산출기준"] = "전일종가×상장주식수"
+        info["전일시가총액_산출기준"] = f"전일종가×{sh_label}"
     elif (
         pd.notna(cur_mcap) and cur_mcap > 0
         and pd.notna(prev_close) and prev_close > 0
@@ -1031,7 +1080,18 @@ def compute_prev_market_cap(info):
         info["전일시가총액_억원"] = round(cur_mcap, 1)
         info["전일시가총액_산출기준"] = "네이버 시가총액(보조)"
 
-    info["시가총액_억원"] = info["전일시가총액_억원"]
+    # 3) 전일대비·등락률 보완 산출
+    if pd.notna(cur_price) and cur_price > 0 and pd.notna(prev_close) and prev_close > 0:
+        if pd.isna(info.get("전일대비")):
+            info["전일대비"] = round(cur_price - prev_close, 0)
+        if pd.isna(info.get("등락률_pct")):
+            info["등락률_pct"] = round(((cur_price - prev_close) / prev_close) * 100.0, 2)
+
+    if pd.isna(info.get("실시간시가총액_억원")) and pd.notna(info.get("전일시가총액_억원")):
+        info["실시간시가총액_억원"] = info["전일시가총액_억원"]
+        info["실시간시가총액_산출기준"] = info.get("전일시가총액_산출기준") or ""
+
+    info["시가총액_억원"] = info.get("실시간시가총액_억원", np.nan)
     return info
 
 
@@ -1154,7 +1214,14 @@ def render_kpi_cards_html(cards, grid_class="kpi-grid-basic"):
         sub_html = f'<div class="kpi-sub">{sub}</div>' if sub else ""
         delta_html = ""
         if delta:
-            d_cls = "kpi-delta-warn" if delta_kind == "warn" else "kpi-delta-ok"
+            d_cls_map = {
+                "warn": "kpi-delta-warn",
+                "ok": "kpi-delta-ok",
+                "up": "kpi-delta-up",
+                "down": "kpi-delta-down",
+                "flat": "kpi-delta-flat",
+            }
+            d_cls = d_cls_map.get(delta_kind, "kpi-delta-ok")
             delta_html = f'<div class="{d_cls}">{delta}</div>'
 
         parts.append(
@@ -3273,12 +3340,18 @@ def _fetch_naver_all_raw(code):
         "업종": "-",
         "현재가": np.nan,
         "전일종가": np.nan,
+        "전일대비": np.nan,
+        "등락률_pct": np.nan,
         "액면가": np.nan,
         "상장주식수": np.nan,
+        "상장주식수_출처": "",
         "현재시가총액_억원": np.nan,
+        "실시간시가총액_억원": np.nan,
+        "실시간시가총액_산출기준": "",
         "전일시가총액_억원": np.nan,
         "시가총액_억원": np.nan,
         "전일시가총액_산출기준": "",
+        "시세조회시각": datetime.datetime.now().strftime("%H:%M:%S"),
         "5일평균거래량": np.nan,
         "전일거래대금_억원": np.nan,
         "5일평균거래대금_억원": np.nan,
@@ -3302,8 +3375,9 @@ def _fetch_naver_all_raw(code):
         except Exception:
             return None
 
-    # Phase 1: 경량 JSON/XML API 5개만 동시 병렬 호출 (150KB 레거시 HTML은 누락 시에만 조건부 호출)
+    # Phase 1: 경량 JSON/XML API 6개(실시간 polling 포함) 동시 병렬 호출
     urls = {
+        "poll": (f"https://polling.finance.naver.com/api/realtime?query=SERVICE_ITEM:{code}", PC_HEADERS),
         "basic": (f"https://m.stock.naver.com/api/stock/{code}/basic", API_HEADERS),
         "integration": (f"https://m.stock.naver.com/api/stock/{code}/integration", API_HEADERS),
         "fchart": (f"https://fchart.stock.naver.com/sise.nhn?symbol={code}&timeframe=day&count=15&requestType=0", PC_HEADERS),
@@ -3312,7 +3386,7 @@ def _fetch_naver_all_raw(code):
     }
 
     resps = {}
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         futs = {pool.submit(_get, u, h): k for k, (u, h) in urls.items()}
         for fut in as_completed(futs):
             resps[futs[fut]] = fut.result()
@@ -3333,15 +3407,34 @@ def _fetch_naver_all_raw(code):
 
             cur_p = parse_number(bd.get("closePrice"))
             diff_p = parse_number(bd.get("compareToPreviousClosePrice"))
+            ratio_p = parse_number(bd.get("fluctuationsRatio"))
             comp_code = str((bd.get("compareToPreviousPrice") or {}).get("code", ""))
-            info["현재가"] = cur_p
-            if pd.notna(cur_p) and pd.notna(diff_p):
+            if pd.notna(cur_p) and cur_p > 0:
+                info["현재가"] = cur_p
+            if pd.notna(diff_p):
                 if comp_code in ("1", "2"):
-                    info["전일종가"] = cur_p - abs(diff_p)
+                    info["전일대비"] = abs(diff_p)
+                    if pd.notna(cur_p):
+                        info["전일종가"] = cur_p - abs(diff_p)
                 elif comp_code in ("4", "5"):
-                    info["전일종가"] = cur_p + abs(diff_p)
+                    info["전일대비"] = -abs(diff_p)
+                    if pd.notna(cur_p):
+                        info["전일종가"] = cur_p + abs(diff_p)
                 elif comp_code == "3":
-                    info["전일종가"] = cur_p
+                    info["전일대비"] = 0.0
+                    if pd.notna(cur_p):
+                        info["전일종가"] = cur_p
+                else:
+                    info["전일대비"] = diff_p
+            if pd.notna(ratio_p):
+                if comp_code in ("1", "2"):
+                    info["등락률_pct"] = round(abs(ratio_p), 2)
+                elif comp_code in ("4", "5"):
+                    info["등락률_pct"] = round(-abs(ratio_p), 2)
+                elif comp_code == "3":
+                    info["등락률_pct"] = 0.0
+                else:
+                    info["등락률_pct"] = round(ratio_p, 2)
 
             for k_flag, label in [
                 ("tradeStopType", "거래정지"),
@@ -3353,6 +3446,43 @@ def _fetch_naver_all_raw(code):
                     info["네이버상태배지"].append(val.get("text") or label)
                 elif val in (True, "Y", "1"):
                     info["네이버상태배지"].append(label)
+        except Exception:
+            pass
+
+    # 실시간 체결 피드(polling) 우선 반영 -> 조회시점 장중 실시간 현재가·전일대비·등락률 확보
+    rpol_p1 = resps.get("poll")
+    if rpol_p1 is not None:
+        try:
+            areas = (rpol_p1.json().get("result") or {}).get("areas") or []
+            for area in areas:
+                for d_it in area.get("datas") or []:
+                    nv_v = parse_number(d_it.get("nv"))
+                    pcv_v = parse_number(d_it.get("pcv"))
+                    cv_v = parse_number(d_it.get("cv"))
+                    cr_v = parse_number(d_it.get("cr"))
+                    rf_cd = str(d_it.get("rf") or "").strip()
+                    if pd.notna(nv_v) and nv_v > 0:
+                        info["현재가"] = nv_v
+                    if pd.notna(pcv_v) and pcv_v > 0:
+                        info["전일종가"] = pcv_v
+                    if pd.notna(cv_v):
+                        if rf_cd in ("1", "2"):
+                            info["전일대비"] = abs(cv_v)
+                        elif rf_cd in ("4", "5"):
+                            info["전일대비"] = -abs(cv_v)
+                        elif rf_cd == "3":
+                            info["전일대비"] = 0.0
+                        else:
+                            info["전일대비"] = cv_v
+                    if pd.notna(cr_v):
+                        if rf_cd in ("1", "2"):
+                            info["등락률_pct"] = round(abs(cr_v), 2)
+                        elif rf_cd in ("4", "5"):
+                            info["등락률_pct"] = round(-abs(cr_v), 2)
+                        elif rf_cd == "3":
+                            info["등락률_pct"] = 0.0
+                        else:
+                            info["등락률_pct"] = round(cr_v, 2)
         except Exception:
             pass
 
@@ -3388,7 +3518,8 @@ def _fetch_naver_all_raw(code):
                     scnt = parse_number(v)
                     if pd.notna(scnt) and scnt > 0:
                         info["상장주식수"] = scnt
-                elif ck == "parValue" or "액면가" in k:
+                        info["상장주식수_출처"] = "네이버"
+                elif ck in ("parValue", "faceValue") or "액면가" in k:
                     m = re.search(r"([0-9,]+)", v)
                     if m:
                         info["액면가"] = parse_number(m.group(1))
@@ -3537,7 +3668,7 @@ def _fetch_naver_all_raw(code):
             pass
 
     need_sise = pd.isna(info["상장주식수"]) or pd.isna(info["현재시가총액_억원"]) or pd.isna(info["전일종가"])
-    need_poll = pd.isna(info["전일종가"]) or pd.isna(info["현재가"])
+    need_poll = (resps.get("poll") is None) and (pd.isna(info["전일종가"]) or pd.isna(info["현재가"]))
     if need_sise or need_poll:
         fb_tasks = {}
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -3598,7 +3729,7 @@ def _fetch_naver_all_raw(code):
 
 def fetch_naver_all(code):
     cache_key = ("naver_all", str(code))
-    hit, val = ttl_cache_get(cache_key, ttl_sec=300)
+    hit, val = ttl_cache_get(cache_key, ttl_sec=30)
     if hit:
         return val
     res = _fetch_naver_all_raw(code)
@@ -5657,7 +5788,7 @@ def evaluate_integrated_rms(naver, dart, params, news_data=None, krx_cls=None, b
         f"[스탁론 RMS 종목 리스크 통합 검토의견서] ({today_str})",
         f"1. 대상종목: {name} ({code} / {market} / 업종: {naver['업종']})",
         f"2. 심사조건: {params['product_type']} | 요청대출금 {params['loan_amount_eok']:.1f}억원",
-        f"3. 시세요약: 전일종가 {fmt_num(naver['전일종가'],'원')} | 전일 시가총액 {fmt_num(mcap,'억원',1)} ({naver['전일시가총액_산출기준']}) | 5일평균거래량 {fmt_num(vol5,'주')} | 5일평균거래대금 {fmt_num(naver['5일평균거래대금_억원'],'억원',1)}",
+        f"3. 시세요약: 현재가 {fmt_num(naver.get('현재가'),'원')}" + (f" ({naver['등락률_pct']:+.2f}%)" if pd.notna(naver.get("등락률_pct")) else "") + f" | 시가총액(실시간) {fmt_num(naver.get('실시간시가총액_억원'),'억원',1)} ({naver.get('실시간시가총액_산출기준') or '-'}) | 전일시총 {fmt_num(mcap,'억원',1)} | 5일평균거래량 {fmt_num(vol5,'주')} | 5일평균거래대금 {fmt_num(naver['5일평균거래대금_억원'],'억원',1)}",
         f"4. 공시현황: 감사의견 [{dart['감사의견']}] | 관리종목 [{dart['관리종목여부']}] | 환기종목 [{dart['투자환기여부']}] | CB {dart['cb_total_eok']:,.1f}억({cb_ratio:.1f}%) | 벌점 {pen_str}",
         f"5. 거래소(KRX) 분류기준: " + (krx_cls["krx_grade"] if krx_cls else "-") + " | 상폐(2026~2029): " + ("전 단계 통과" if not delist_future_fail_years else f"{', '.join(delist_future_fail_years)}년 미달 경고"),
         f"6. 블랙리스트 현황: {bl_summary_line}",
@@ -6023,7 +6154,7 @@ with main_tab_rms:
 
         t_fetch_start = time.perf_counter()
 
-        _n_cached, _ = ttl_cache_get(("naver_all", str(target_code)), 300)
+        _n_cached, _ = ttl_cache_get(("naver_all", str(target_code)), 30)
         _d_cached, _ = ttl_cache_get(("dart_all", str(target_code), str(corp_code), str(dart_api_key or "").strip()[:12], str(corp_map_err)), 600)
         _news_cached, _ = ttl_cache_get(("issue_news", str(target_code), str(initial_stock_name), int(news_lookback_days), str(custom_news_keywords or "").strip(), bool(fast_news_mode)), 300)
         all_from_cache = _n_cached and _d_cached and _news_cached
@@ -6071,9 +6202,8 @@ with main_tab_rms:
                 dart_sh = fetch_dart_shares_fallback(target_code, corp_code, dart_api_key)
                 if pd.notna(dart_sh):
                     naver["상장주식수"] = dart_sh
+                    naver["상장주식수_출처"] = "DART"
                     compute_prev_market_cap(naver)
-                    if naver["전일시가총액_산출기준"] == "전일종가×상장주식수":
-                        naver["전일시가총액_산출기준"] = "전일종가×DART발행주식수"
                     if pd.notna(naver["5일평균거래량"]) and naver["상장주식수"] > 0:
                         naver["월환산거래회전율_pct"] = round(((naver["5일평균거래량"] * 20.0) / naver["상장주식수"]) * 100.0, 2)
 
@@ -6208,9 +6338,57 @@ with main_tab_rms:
         # ==============================================================================
         st.markdown('<div class="sec-hdr">1~2. 종목 기본정보 · 시세 · 5일 거래량/대금 · 밸류에이션 (네이버증권 실시간)</div>', unsafe_allow_html=True)
 
+        cur_price_v = naver.get("현재가", np.nan)
+        diff_price_v = naver.get("전일대비", np.nan)
+        chg_pct_v = naver.get("등락률_pct", np.nan)
+        if pd.notna(chg_pct_v):
+            if chg_pct_v > 0:
+                pct_short_str = f"+{chg_pct_v:.2f}%"
+                diff_txt = f" (+{diff_price_v:,.0f}원)" if pd.notna(diff_price_v) else ""
+                price_delta_txt = f"▲ {pct_short_str}{diff_txt}"
+                price_delta_kind = "up"
+            elif chg_pct_v < 0:
+                pct_short_str = f"{chg_pct_v:.2f}%"
+                diff_txt = f" (-{abs(diff_price_v):,.0f}원)" if pd.notna(diff_price_v) else ""
+                price_delta_txt = f"▼ {pct_short_str}{diff_txt}"
+                price_delta_kind = "down"
+            else:
+                pct_short_str = "0.00%"
+                price_delta_txt = "0.00% (보합)"
+                price_delta_kind = "flat"
+        else:
+            pct_short_str = ""
+            price_delta_txt = ""
+            price_delta_kind = "flat"
+
+        cur_price_card_val = (
+            f"{fmt_num(cur_price_v, '원')} ({pct_short_str})"
+            if pd.notna(cur_price_v) and pct_short_str
+            else fmt_num(cur_price_v, "원")
+        )
+        cur_price_sub_parts = []
+        if pd.notna(naver.get("전일종가")):
+            cur_price_sub_parts.append(f"전일종가 {fmt_num(naver['전일종가'], '원')}")
+        if naver.get("시세조회시각"):
+            cur_price_sub_parts.append(f"조회 {naver['시세조회시각']}")
+        cur_price_sub = " · ".join(cur_price_sub_parts)
+
+        rt_mcap_v = naver.get("실시간시가총액_억원", naver.get("현재시가총액_억원", np.nan))
+        rt_mcap_basis = naver.get("실시간시가총액_산출기준") or "-"
+
         basic_kpi_cards = [
-            {"label": "전일종가", "value": fmt_num(naver["전일종가"], "원")},
-            {"label": "전일 시가총액", "value": fmt_num(naver["전일시가총액_억원"], "억원", 1), "sub": f"기준: {naver['전일시가총액_산출기준'] or '-'}"},
+            {
+                "label": "현재가 (등락률%)",
+                "value": cur_price_card_val,
+                "delta": price_delta_txt,
+                "delta_kind": price_delta_kind,
+                "sub": cur_price_sub,
+            },
+            {
+                "label": "시가총액 (실시간)",
+                "value": fmt_num(rt_mcap_v, "억원", 1),
+                "sub": f"기준: {rt_mcap_basis}",
+            },
             {"label": "5일 평균거래량", "value": fmt_num(naver["5일평균거래량"], "주")},
             {"label": "5일 평균거래대금", "value": fmt_num(naver["5일평균거래대금_억원"], "억원", 1)},
             {"label": "PER", "value": fmt_num(naver["PER"], "배", 2)},
@@ -6218,13 +6396,18 @@ with main_tab_rms:
         ]
         st.markdown(render_kpi_cards_html(basic_kpi_cards, grid_class="kpi-grid-basic"), unsafe_allow_html=True)
 
+        kv_price_display = (
+            f"{fmt_num(cur_price_v)} ({pct_short_str})"
+            if pd.notna(cur_price_v) and pct_short_str
+            else fmt_num(cur_price_v)
+        )
         basic_kv_items = [
             ("종목코드", naver["종목코드"]),
             ("종목명", naver["종목명"]),
             ("시장", rms["market"]),
             ("업종", naver["업종"]),
-            ("전일 시가총액(억원)", fmt_num(naver["전일시가총액_억원"], "", 1)),
-            ("전일종가(원)", fmt_num(naver["전일종가"])),
+            ("시가총액(억원, 실시간)", fmt_num(rt_mcap_v, "", 1)),
+            ("현재가(원)", kv_price_display),
             ("상장주식수(주)", fmt_num(naver["상장주식수"])),
             ("액면가(원)", fmt_num(naver["액면가"])),
             ("5일평균거래량(주)", fmt_num(naver["5일평균거래량"])),
