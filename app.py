@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-스탁론 RMS 종목 리스크 실시간 심사 대시보드 v3.8 (반응형 자동 글씨크기 조절 · 초고속 로딩판)
+스탁론 RMS 종목 리스크 실시간 심사 대시보드 v3.9 (블랙리스트 상단 표기 · 실시간 파일 업데이트 연동판)
 - 반영 기준:
   1) [2025.01 관계기관 합동] 상장폐지 제도 개선방안 (2026~2029 시총/매출 단계별 상향, 2회 연속 감사의견 미달 즉시상폐,
      해소 시 실질심사, 분할재상장 존속법인 심사, 형식·실질 병행심사 및 개선기간/심의단계 축소)
@@ -487,6 +487,150 @@ st.markdown("""
         }
         .resp-table td.rt-status-cell {
             white-space: normal;
+        }
+    }
+
+    /* =========================================================================
+       상단 블랙리스트 현황 배너 (반응형 50% / 100% 상품별 실시간 표기)
+       ========================================================================= */
+    .bl-panel {
+        border-radius: 10px;
+        padding: 12px 16px;
+        margin-bottom: 12px;
+        border: 1px solid rgba(148, 163, 184, 0.36);
+        background-color: var(--secondary-background-color);
+        color: var(--text-color);
+    }
+    .bl-panel-hit {
+        background-color: rgba(220, 38, 38, 0.10);
+        border: 1px solid rgba(239, 68, 68, 0.45);
+        border-left: 6px solid #DC2626;
+    }
+    .bl-panel-partial {
+        background-color: rgba(217, 119, 6, 0.11);
+        border: 1px solid rgba(245, 158, 11, 0.48);
+        border-left: 6px solid #D97706;
+    }
+    .bl-panel-clear {
+        background-color: rgba(22, 163, 74, 0.09);
+        border: 1px solid rgba(34, 197, 94, 0.42);
+        border-left: 6px solid #16A34A;
+    }
+    .bl-panel-empty {
+        background-color: var(--secondary-background-color);
+        border-left: 5px solid #94A3B8;
+    }
+    .bl-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px 12px;
+        margin-bottom: 9px;
+    }
+    .bl-title {
+        font-size: clamp(0.88rem, 0.80rem + 0.35vw, 1.04rem);
+        font-weight: 800;
+        color: var(--text-color);
+        line-height: 1.3;
+    }
+    .bl-meta {
+        font-size: clamp(0.70rem, 0.66rem + 0.18vw, 0.80rem);
+        color: var(--text-color);
+        opacity: 0.78;
+        margin-left: 6px;
+        font-weight: 500;
+    }
+    .bl-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+    }
+    .bl-card {
+        background-color: var(--background-color);
+        border: 1px solid rgba(148, 163, 184, 0.30);
+        border-radius: 8px;
+        padding: 9px 11px;
+        min-width: 0;
+    }
+    .bl-card-active {
+        border: 1.5px solid rgba(59, 130, 246, 0.72);
+        box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.18);
+    }
+    .bl-card-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 4px;
+        margin-bottom: 6px;
+    }
+    .bl-prod-name {
+        font-size: clamp(0.75rem, 0.70rem + 0.22vw, 0.86rem);
+        font-weight: 800;
+        color: var(--text-color);
+    }
+    .bl-active-chip {
+        font-size: 0.68rem;
+        font-weight: 700;
+        padding: 1px 6px;
+        border-radius: 8px;
+        background-color: rgba(59, 130, 246, 0.16);
+        color: var(--text-color);
+        margin-left: 4px;
+    }
+    .bl-tags {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
+    }
+    .bl-tag {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 10px;
+        font-size: clamp(0.70rem, 0.66rem + 0.16vw, 0.79rem);
+        font-weight: 700;
+        background-color: #FEE2E2;
+        color: #991B1B !important;
+        border: 1px solid #FCA5A5;
+        line-height: 1.35;
+        word-break: keep-all;
+    }
+    .bl-tag-crit {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 10px;
+        font-size: clamp(0.70rem, 0.66rem + 0.16vw, 0.79rem);
+        font-weight: 800;
+        background-color: #991B1B;
+        color: #FFFFFF !important;
+        border: 1px solid #7F1D1D;
+        line-height: 1.35;
+        word-break: keep-all;
+    }
+    .bl-tag-ok {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 10px;
+        font-size: clamp(0.70rem, 0.66rem + 0.16vw, 0.79rem);
+        font-weight: 700;
+        background-color: #DCFCE7;
+        color: #166534 !important;
+        border: 1px solid #86EFAC;
+        line-height: 1.35;
+    }
+    @media (max-width: 720px) {
+        .bl-panel {
+            padding: 10px 12px;
+        }
+        .bl-grid {
+            grid-template-columns: 1fr;
+            gap: 6px;
+        }
+        .bl-meta {
+            display: block;
+            margin-left: 0;
+            margin-top: 2px;
         }
     }
 
@@ -1068,6 +1212,566 @@ def render_responsive_status_table(df, status_col):
 
     parts.append("</tbody></table></div>")
     return "".join(parts)
+
+
+# ==============================================================================
+# 0.5 스탁론 블랙리스트 엑셀 파싱 · 자동 감지 · 실시간 업데이트 엔진
+#     - 시트: 50%(일반상품) / 100%(집중투자 상품) 지원 (헤더 유무·앞자리 따옴표(') 자동 정제)
+#     - openpyxl 미설치 환경에서도 동작하는 순수 파이썬 내장 XLSX XML 파서 포함
+#     - 업데이트 방식 2가지 모두 지원:
+#       1) GitHub 저장소/로컬 폴더에 최신 '*블랙리스트*.xlsx' 추가·덮어쓰기 -> 날짜·수정시각 자동 감지
+#       2) 대시보드 사이드바에서 '.xlsx' 파일 직접 업로드 -> 즉시 반영(서버 런타임 공유)
+# ==============================================================================
+if hasattr(st, "cache_resource"):
+    @st.cache_resource(show_spinner=False)
+    def _get_blacklist_runtime_store():
+        return {"lock": threading.Lock(), "uploaded": None}
+else:
+    _FALLBACK_BL_STORE = {"lock": threading.Lock(), "uploaded": None}
+
+    def _get_blacklist_runtime_store():
+        return _FALLBACK_BL_STORE
+
+
+def _extract_date_from_filename(filename):
+    """파일명에서 기준일자 추출 -> (display_str, sort_tuple)"""
+    bn = os.path.basename(str(filename or ""))
+    m4 = re.search(r"(20\d{2})[.\-_년\s]?(\d{1,2})[.\-_월\s]?(\d{1,2})", bn)
+    if m4:
+        y, mo, d = int(m4.group(1)), int(m4.group(2)), int(m4.group(3))
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return f"{y:04d}.{mo:02d}.{d:02d}", (y, mo, d)
+    m2 = re.search(r"(?<!\d)(\d{2})[.\-_](\d{1,2})[.\-_](\d{1,2})(?!\d)", bn)
+    if m2:
+        y, mo, d = 2000 + int(m2.group(1)), int(m2.group(2)), int(m2.group(3))
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return f"{y:04d}.{mo:02d}.{d:02d}", (y, mo, d)
+    return "", (0, 0, 0)
+
+
+def _col_letters_to_idx(ref_str):
+    m = re.match(r"([A-Za-z]+)", str(ref_str or ""))
+    if not m:
+        return None
+    idx = 0
+    for ch in m.group(1).upper():
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx - 1
+
+
+def _read_xlsx_sheets_from_bytes(xlsx_bytes):
+    """
+    순수 파이썬(ZIP+XML) 우선 고속 파서 (openpyxl 미설치 환경에서도 100% 동작)
+    실패 시 openpyxl 폴백. 반환: {sheet_name: [(col0, col1, col2), ...]}
+    """
+    try:
+        sheets_out = {}
+        with zipfile.ZipFile(io.BytesIO(xlsx_bytes)) as zf:
+            names = set(zf.namelist())
+            shared_strings = []
+            if "xl/sharedStrings.xml" in names:
+                with zf.open("xl/sharedStrings.xml") as f:
+                    for _ev, elem in ET.iterparse(f, events=("end",)):
+                        if elem.tag.endswith("}si") or elem.tag == "si":
+                            txt_parts = []
+                            for t_el in elem.iter():
+                                if (t_el.tag.endswith("}t") or t_el.tag == "t") and t_el.text:
+                                    txt_parts.append(t_el.text)
+                            shared_strings.append("".join(txt_parts))
+                            elem.clear()
+
+            rid_to_target = {}
+            if "xl/_rels/workbook.xml.rels" in names:
+                rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+                for rel in rels_root:
+                    rid = rel.attrib.get("Id", "")
+                    tgt = rel.attrib.get("Target", "")
+                    if rid and tgt:
+                        tgt_norm = tgt.lstrip("/")
+                        if not tgt_norm.startswith("xl/"):
+                            tgt_norm = "xl/" + tgt_norm
+                        rid_to_target[rid] = tgt_norm
+
+            sheet_entries = []
+            if "xl/workbook.xml" in names:
+                wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+                for el in wb_root.iter():
+                    if el.tag.endswith("}sheet") or el.tag == "sheet":
+                        sname = el.attrib.get("name", "")
+                        rid = ""
+                        for ak, av in el.attrib.items():
+                            if ak.endswith("}id") or ak == "id":
+                                rid = av
+                                break
+                        target = rid_to_target.get(rid, "")
+                        if sname and target and target in names:
+                            sheet_entries.append((sname, target))
+
+            for sname, spath in sheet_entries:
+                rows_parsed = []
+                with zf.open(spath) as f:
+                    for _ev, elem in ET.iterparse(f, events=("end",)):
+                        if elem.tag.endswith("}row") or elem.tag == "row":
+                            row_vals = ["", "", "", ""]
+                            col_cursor = 0
+                            for c_el in elem:
+                                if not (c_el.tag.endswith("}c") or c_el.tag == "c"):
+                                    continue
+                                ref = c_el.attrib.get("r", "")
+                                cidx = _col_letters_to_idx(ref)
+                                if cidx is None:
+                                    cidx = col_cursor
+                                col_cursor = cidx + 1
+                                if cidx >= 4:
+                                    continue
+                                ctype = c_el.attrib.get("t", "")
+                                val = ""
+                                if ctype == "inlineStr":
+                                    parts = []
+                                    for t_el in c_el.iter():
+                                        if (t_el.tag.endswith("}t") or t_el.tag == "t") and t_el.text:
+                                            parts.append(t_el.text)
+                                    val = "".join(parts)
+                                else:
+                                    v_el = None
+                                    for ch_el in c_el:
+                                        if ch_el.tag.endswith("}v") or ch_el.tag == "v":
+                                            v_el = ch_el
+                                            break
+                                    if v_el is not None and v_el.text is not None:
+                                        raw_v = v_el.text
+                                        if ctype == "s":
+                                            try:
+                                                val = shared_strings[int(raw_v)]
+                                            except Exception:
+                                                val = raw_v
+                                        else:
+                                            val = raw_v
+                                row_vals[cidx] = val
+                            if any(x != "" for x in row_vals[:3]):
+                                rows_parsed.append((row_vals[0], row_vals[1], row_vals[2]))
+                            elem.clear()
+                sheets_out[sname] = rows_parsed
+        if sheets_out:
+            return sheets_out
+    except Exception:
+        pass
+
+    import openpyxl
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), read_only=True, data_only=True)
+    sheets_out = {}
+    try:
+        for sname in wb.sheetnames:
+            ws = wb[sname]
+            rows_parsed = []
+            for r in ws.iter_rows(values_only=True):
+                if not r:
+                    continue
+                vals = ["" if (i >= len(r) or r[i] is None) else str(r[i]) for i in range(3)]
+                if any(v.strip() != "" for v in vals):
+                    rows_parsed.append((vals[0], vals[1], vals[2]))
+            sheets_out[sname] = rows_parsed
+    finally:
+        wb.close()
+    return sheets_out
+
+
+def _clean_bl_cell(val):
+    s = str(val or "").strip()
+    if s.startswith("'"):
+        s = s.lstrip("'").strip()
+    return s
+
+
+def _normalize_bl_code(raw_code):
+    c = _clean_bl_cell(raw_code).upper()
+    if c.endswith(".0") and c[:-2].isdigit():
+        c = c[:-2]
+    if c.isdigit() and len(c) < 6:
+        c = c.zfill(6)
+    return c
+
+
+def _build_blacklist_sheet_index(rows):
+    """(code, name, reason) 행 리스트 -> code_map, name_to_code 구축 (헤더행 자동 스킵 + 사유 중복제거)"""
+    code_map = {}
+    name_to_code = {}
+    header_tokens = {"종목코드", "단축코드", "코드", "STOCK_CODE", "CODE"}
+    for raw_c, raw_n, raw_r in rows:
+        code = _normalize_bl_code(raw_c)
+        name = _clean_bl_cell(raw_n)
+        reason = _clean_bl_cell(raw_r)
+        if not code or code in header_tokens or len(code) != 6:
+            continue
+        if code not in code_map:
+            code_map[code] = {"name": name, "reasons": [], "hold_blocked": False}
+        elif name and not code_map[code]["name"]:
+            code_map[code]["name"] = name
+        if reason and reason not in code_map[code]["reasons"]:
+            code_map[code]["reasons"].append(reason)
+        if "보유불가" in reason:
+            code_map[code]["hold_blocked"] = True
+        if name:
+            name_to_code[re.sub(r"\s+", "", name).upper()] = code
+    return code_map, name_to_code
+
+
+def parse_blacklist_excel_bytes(xlsx_bytes, filename="", source_label="", fallback_mtime=None):
+    """블랙리스트 엑셀 바이트를 파싱해 50%/100% 조회 인덱스 사전 반환"""
+    sheets = _read_xlsx_sheets_from_bytes(xlsx_bytes)
+    sheet_names = list(sheets.keys())
+    if not sheet_names:
+        raise ValueError("엑셀 파일에 읽을 수 있는 시트가 없습니다.")
+
+    sh_50 = next((s for s in sheet_names if "50" in s or "일반" in s), None)
+    sh_100 = next((s for s in sheet_names if "100" in s or "집중" in s), None)
+    if sh_50 is None and sh_100 is None:
+        sh_50 = sheet_names[0]
+        if len(sheet_names) >= 2:
+            sh_100 = sheet_names[1]
+
+    map_50, n2c_50 = _build_blacklist_sheet_index(sheets.get(sh_50, [])) if sh_50 else ({}, {})
+    map_100, n2c_100 = _build_blacklist_sheet_index(sheets.get(sh_100, [])) if sh_100 else ({}, {})
+
+    if not map_50 and not map_100:
+        raise ValueError("블랙리스트 종목 데이터(6자리 종목코드, 종목명, 제한사유)를 찾지 못했습니다.")
+
+    base_date, _ = _extract_date_from_filename(filename)
+    if not base_date:
+        if fallback_mtime:
+            base_date = datetime.datetime.fromtimestamp(fallback_mtime).strftime("%Y.%m.%d")
+        else:
+            base_date = datetime.datetime.now().strftime("%Y.%m.%d")
+
+    return {
+        "loaded": True,
+        "filename": os.path.basename(str(filename or "blacklist.xlsx")),
+        "base_date": base_date,
+        "source_label": source_label or "파일 로드",
+        "sheet_50_name": sh_50 or "-",
+        "sheet_100_name": sh_100 or "-",
+        "map_50": map_50,
+        "map_100": map_100,
+        "n2c_50": n2c_50,
+        "n2c_100": n2c_100,
+        "count_50": len(map_50),
+        "count_100": len(map_100),
+        "updated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "error": "",
+    }
+
+
+def _get_runtime_blacklist_paths():
+    try:
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+    except Exception:
+        base_dir = os.getcwd()
+    rt_dir = os.path.join(base_dir, ".rms_blacklist_runtime")
+    return rt_dir, os.path.join(rt_dir, "uploaded_blacklist.xlsx"), os.path.join(rt_dir, "meta.json")
+
+
+def save_uploaded_blacklist(xlsx_bytes, filename):
+    """화면에서 업로드한 최신 블랙리스트를 파싱해 서버 런타임 메모리(및 가능 시 디스크)에 즉시 반영"""
+    parsed = parse_blacklist_excel_bytes(
+        xlsx_bytes, filename=filename, source_label="화면 업로드 적용"
+    )
+    store = _get_blacklist_runtime_store()
+    with store["lock"]:
+        store["uploaded"] = parsed
+
+    rt_dir, xlsx_path, meta_path = _get_runtime_blacklist_paths()
+    try:
+        os.makedirs(rt_dir, exist_ok=True)
+        with open(xlsx_path, "wb") as f:
+            f.write(xlsx_bytes)
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump({"filename": parsed["filename"], "base_date": parsed["base_date"]}, f, ensure_ascii=False)
+    except Exception:
+        pass
+    return parsed
+
+
+def clear_uploaded_blacklist():
+    """화면 업로드 오버라이드를 제거하고 저장소/폴더 기본 파일로 복원"""
+    store = _get_blacklist_runtime_store()
+    with store["lock"]:
+        store["uploaded"] = None
+    _rt_dir, xlsx_path, meta_path = _get_runtime_blacklist_paths()
+    for p in (xlsx_path, meta_path):
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+        except Exception:
+            pass
+
+
+def find_latest_repo_blacklist_file():
+    """app.py 폴더·작업 폴더·data/ 하위에서 최신 블랙리스트 .xlsx 파일 자동 탐색 (파일명 날짜 -> 수정시각 우선)"""
+    search_dirs = []
+    try:
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        search_dirs.append(script_dir)
+        search_dirs.append(os.path.join(script_dir, "data"))
+        search_dirs.append(os.path.join(script_dir, "blacklist"))
+    except Exception:
+        pass
+    cwd = os.getcwd()
+    for d in (cwd, os.path.join(cwd, "data"), os.path.join(cwd, "blacklist")):
+        if d not in search_dirs:
+            search_dirs.append(d)
+
+    found = []
+    seen_real = set()
+    for d in search_dirs:
+        if not d or not os.path.isdir(d):
+            continue
+        try:
+            for fn in os.listdir(d):
+                if fn.startswith("~$") or not fn.lower().endswith(".xlsx"):
+                    continue
+                if ("블랙리스트" in fn) or ("blacklist" in fn.lower()):
+                    fp = os.path.join(d, fn)
+                    rp = os.path.realpath(fp)
+                    if rp in seen_real or not os.path.isfile(fp):
+                        continue
+                    seen_real.add(rp)
+                    _, dt_tuple = _extract_date_from_filename(fn)
+                    st_info = os.stat(fp)
+                    found.append((dt_tuple, st_info.st_mtime, fp))
+        except Exception:
+            continue
+
+    if not found:
+        return None
+    found.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return found[0][2]
+
+
+def load_active_blacklist():
+    """
+    현재 적용할 블랙리스트 자동 결정:
+    1) 화면 업로드 런타임 파일 (메모리 또는 .rms_blacklist_runtime 디스크)
+    2) GitHub 저장소 / 로컬 폴더 내 최신 '*블랙리스트*.xlsx' (파일 덮어쓰기 시 mtime/size로 자동 갱신)
+    3) 환경변수 BLACKLIST_URL (선택)
+    """
+    store = _get_blacklist_runtime_store()
+    with store["lock"]:
+        if store["uploaded"] is not None:
+            return store["uploaded"]
+
+    _rt_dir, rt_xlsx, rt_meta = _get_runtime_blacklist_paths()
+    if os.path.isfile(rt_xlsx):
+        try:
+            st_info = os.stat(rt_xlsx)
+            orig_fn = "uploaded_blacklist.xlsx"
+            if os.path.isfile(rt_meta):
+                with open(rt_meta, "r", encoding="utf-8") as mf:
+                    orig_fn = json.load(mf).get("filename") or orig_fn
+            cache_key = ("bl_file", rt_xlsx, st_info.st_mtime_ns, st_info.st_size, orig_fn)
+            hit, cached = ttl_cache_get(cache_key, ttl_sec=86400)
+            if hit:
+                return cached
+            with open(rt_xlsx, "rb") as f:
+                parsed = parse_blacklist_excel_bytes(
+                    f.read(), filename=orig_fn, source_label="화면 업로드 적용", fallback_mtime=st_info.st_mtime
+                )
+            ttl_cache_set(cache_key, parsed)
+            return parsed
+        except Exception:
+            pass
+
+    repo_fp = find_latest_repo_blacklist_file()
+    if repo_fp:
+        try:
+            st_info = os.stat(repo_fp)
+            cache_key = ("bl_file", repo_fp, st_info.st_mtime_ns, st_info.st_size)
+            hit, cached = ttl_cache_get(cache_key, ttl_sec=86400)
+            if hit:
+                return cached
+            with open(repo_fp, "rb") as f:
+                parsed = parse_blacklist_excel_bytes(
+                    f.read(),
+                    filename=os.path.basename(repo_fp),
+                    source_label="저장소 파일 자동연동",
+                    fallback_mtime=st_info.st_mtime,
+                )
+            ttl_cache_set(cache_key, parsed)
+            return parsed
+        except Exception as e:
+            return {
+                "loaded": False, "filename": os.path.basename(repo_fp), "base_date": "-",
+                "source_label": "파싱 오류", "map_50": {}, "map_100": {}, "n2c_50": {}, "n2c_100": {},
+                "count_50": 0, "count_100": 0, "error": f"블랙리스트 파일 읽기 오류: {str(e)[:120]}",
+            }
+
+    bl_url = str(get_secret_or_env("BLACKLIST_URL", "")).strip()
+    if bl_url:
+        cache_key = ("bl_url", bl_url)
+        hit, cached = ttl_cache_get(cache_key, ttl_sec=600)
+        if hit:
+            return cached
+        try:
+            r = get_http_sessions()["naver"].get(bl_url, timeout=(3.0, 10.0))
+            if r.status_code == 200 and r.content.startswith(b"PK"):
+                fn_u = urllib.parse.unquote(bl_url.split("?")[0].split("/")[-1]) or "blacklist.xlsx"
+                parsed = parse_blacklist_excel_bytes(r.content, filename=fn_u, source_label="원격 URL 자동연동")
+                ttl_cache_set(cache_key, parsed)
+                return parsed
+        except Exception:
+            pass
+
+    return {
+        "loaded": False, "filename": "", "base_date": "-", "source_label": "미등록",
+        "map_50": {}, "map_100": {}, "n2c_50": {}, "n2c_100": {},
+        "count_50": 0, "count_100": 0, "error": "",
+    }
+
+
+def lookup_stock_in_blacklist(bl_data, code, stock_name=""):
+    """조회 종목의 50%(일반) / 100%(집중) 블랙리스트 등재 여부 및 사유 조회"""
+    if not bl_data or not bl_data.get("loaded"):
+        return {
+            "loaded": False, "base_date": "-", "filename": "",
+            "in_50": False, "reasons_50": [], "hold_50": False,
+            "in_100": False, "reasons_100": [], "hold_100": False,
+            "status_key": "unloaded", "short_label": "파일 미등록",
+        }
+
+    c_norm = _normalize_bl_code(code)
+    nm_key = re.sub(r"\s+", "", str(stock_name or "")).upper()
+
+    m50 = bl_data.get("map_50") or {}
+    m100 = bl_data.get("map_100") or {}
+
+    rec50 = m50.get(c_norm)
+    if rec50 is None and nm_key and nm_key in (bl_data.get("n2c_50") or {}):
+        rec50 = m50.get(bl_data["n2c_50"][nm_key])
+
+    rec100 = m100.get(c_norm)
+    if rec100 is None and nm_key and nm_key in (bl_data.get("n2c_100") or {}):
+        rec100 = m100.get(bl_data["n2c_100"][nm_key])
+
+    in_50 = rec50 is not None
+    in_100 = rec100 is not None
+    r50 = list(rec50["reasons"]) if in_50 else []
+    r100 = list(rec100["reasons"]) if in_100 else []
+    h50 = bool(rec50.get("hold_blocked")) if in_50 else False
+    h100 = bool(rec100.get("hold_blocked")) if in_100 else False
+
+    if in_50 and in_100:
+        status_key = "both"
+        short_label = "⛔ 블랙리스트 등재 (50%·100% / 보유불가 포함)" if (h50 or h100) else "🚫 블랙리스트 등재 (50%·100% 모두)"
+    elif in_50:
+        status_key = "only_50"
+        short_label = "🟠 50%(일반) 블랙리스트 등재 (100% 미등재)"
+    elif in_100:
+        status_key = "only_100"
+        short_label = "🟠 100%(집중) 전용 블랙리스트 등재 (50% 정상)"
+    else:
+        status_key = "clear"
+        short_label = "✅ 블랙리스트 미등재 (50%·100% 정상)"
+
+    return {
+        "loaded": True,
+        "base_date": bl_data.get("base_date", "-"),
+        "filename": bl_data.get("filename", ""),
+        "source_label": bl_data.get("source_label", ""),
+        "count_50": bl_data.get("count_50", 0),
+        "count_100": bl_data.get("count_100", 0),
+        "in_50": in_50,
+        "reasons_50": r50,
+        "hold_50": h50,
+        "in_100": in_100,
+        "reasons_100": r100,
+        "hold_100": h100,
+        "status_key": status_key,
+        "short_label": short_label,
+    }
+
+
+def render_blacklist_top_banner_html(bl_info, stock_name, stock_code, product_type):
+    """화면 최상단에 조회 종목의 블랙리스트 등재 여부(50%/100%)와 기준일·사유를 반응형 카드로 렌더링"""
+    if not bl_info.get("loaded"):
+        return (
+            '<div class="bl-panel bl-panel-empty">'
+            '<div class="bl-header" style="margin-bottom:0;">'
+            '<div class="bl-title">🚫 스탁론 블랙리스트 미연동'
+            '<span class="bl-meta">왼쪽 사이드바 [🚫 블랙리스트 파일 관리]에서 최신 .xlsx 파일을 업로드하거나 GitHub 저장소에 함께 올리면 상단에 자동 표기됩니다.</span>'
+            '</div>'
+            '</div></div>'
+        )
+
+    sk = bl_info["status_key"]
+    if sk == "both":
+        panel_cls = "bl-panel bl-panel-hit"
+        top_pill = f'<span class="pill-red">{html.escape(bl_info["short_label"])}</span>'
+    elif sk in ("only_50", "only_100"):
+        panel_cls = "bl-panel bl-panel-partial"
+        top_pill = f'<span class="pill-amber">{html.escape(bl_info["short_label"])}</span>'
+    else:
+        panel_cls = "bl-panel bl-panel-clear"
+        top_pill = f'<span class="pill-green">{html.escape(bl_info["short_label"])}</span>'
+
+    def _tags_html(is_in, reasons):
+        if not is_in:
+            return '<span class="bl-tag-ok">✅ 블랙리스트 미등재 (정상)</span>'
+        if not reasons:
+            return '<span class="bl-tag">🚫 블랙리스트 등재 (사유 미기재)</span>'
+        out_t = []
+        for rs in reasons:
+            cls = "bl-tag-crit" if "보유불가" in rs else "bl-tag"
+            out_t.append(f'<span class="{cls}">{html.escape(rs)}</span>')
+        return "".join(out_t)
+
+    is_100_active = ("100%" in str(product_type))
+    c50_cls = "bl-card" + ("" if is_100_active else " bl-card-active")
+    c100_cls = "bl-card" + (" bl-card-active" if is_100_active else "")
+    c50_chip = '' if is_100_active else '<span class="bl-active-chip">현재 심사상품</span>'
+    c100_chip = '<span class="bl-active-chip">현재 심사상품</span>' if is_100_active else ''
+
+    st50_lbl = (
+        f'<span class="pill-red" style="font-size:0.74rem; padding:2px 8px;">⛔ 매수·보유불가 ({len(bl_info["reasons_50"])}건)</span>'
+        if bl_info["hold_50"]
+        else (
+            f'<span class="pill-red" style="font-size:0.74rem; padding:2px 8px;">🚫 등재 ({len(bl_info["reasons_50"])}건)</span>'
+            if bl_info["in_50"]
+            else '<span class="pill-green" style="font-size:0.74rem; padding:2px 8px;">✅ 정상</span>'
+        )
+    )
+    st100_lbl = (
+        f'<span class="pill-red" style="font-size:0.74rem; padding:2px 8px;">⛔ 매수·보유불가 ({len(bl_info["reasons_100"])}건)</span>'
+        if bl_info["hold_100"]
+        else (
+            f'<span class="pill-red" style="font-size:0.74rem; padding:2px 8px;">🚫 등재 ({len(bl_info["reasons_100"])}건)</span>'
+            if bl_info["in_100"]
+            else '<span class="pill-green" style="font-size:0.74rem; padding:2px 8px;">✅ 정상</span>'
+        )
+    )
+
+    meta_txt = (
+        f"기준일 {bl_info['base_date']} · {bl_info['filename']} "
+        f"(50% {bl_info['count_50']:,}종목 / 100% {bl_info['count_100']:,}종목 · {bl_info['source_label']})"
+    )
+
+    return (
+        f'<div class="{panel_cls}">'
+        f'<div class="bl-header">'
+        f'<div class="bl-title">🚫 스탁론 블랙리스트 현황 — {html.escape(str(stock_name))} ({html.escape(str(stock_code))})'
+        f'<span class="bl-meta">{html.escape(meta_txt)}</span></div>'
+        f'<div>{top_pill}</div>'
+        f'</div>'
+        f'<div class="bl-grid">'
+        f'<div class="{c50_cls}">'
+        f'<div class="bl-card-head"><span class="bl-prod-name">일반상품 (50%){c50_chip}</span>{st50_lbl}</div>'
+        f'<div class="bl-tags">{_tags_html(bl_info["in_50"], bl_info["reasons_50"])}</div>'
+        f'</div>'
+        f'<div class="{c100_cls}">'
+        f'<div class="bl-card-head"><span class="bl-prod-name">집중투자 상품 (100%){c100_chip}</span>{st100_lbl}</div>'
+        f'<div class="bl-tags">{_tags_html(bl_info["in_100"], bl_info["reasons_100"])}</div>'
+        f'</div>'
+        f'</div>'
+        f'</div>'
+    )
 
 
 # ==============================================================================
@@ -3308,7 +4012,7 @@ def evaluate_krx_classification(naver, dart, news_data, params):
 # ==============================================================================
 # 4. 통합 심사 엔진: [2025.01 상장폐지 제도개선안] + [2026.12 스탁론 리스크관리방안]
 # ==============================================================================
-def evaluate_integrated_rms(naver, dart, params, news_data=None, krx_cls=None):
+def evaluate_integrated_rms(naver, dart, params, news_data=None, krx_cls=None, bl_info=None):
     code = naver["종목코드"]
     name = naver["종목명"] or code
     market = "코스닥" if "코스닥" in str(naver["시장구분"]) else "코스피"
@@ -3602,6 +4306,22 @@ def evaluate_integrated_rms(naver, dart, params, news_data=None, krx_cls=None):
     if len(dart["소송횡령배임목록_2년"]) > 0:
         extra_warnings.append(f"최근 2년 소송·횡령·배임 공시 {len(dart['소송횡령배임목록_2년'])}건")
 
+    # 블랙리스트 등재 여부 연동 (선택 상품 기준 우선 경고)
+    bl_summary_line = "블랙리스트 파일 미등록"
+    if bl_info and bl_info.get("loaded"):
+        s50 = ("등재(" + ", ".join(bl_info["reasons_50"]) + ")") if bl_info["in_50"] else "미등재"
+        s100 = ("등재(" + ", ".join(bl_info["reasons_100"]) + ")") if bl_info["in_100"] else "미등재"
+        bl_summary_line = f"{bl_info['base_date']} 기준 | 50%(일반): {s50} / 100%(집중): {s100}"
+        is_100_sel = ("100%" in str(params.get("product_type", "")))
+        if is_100_sel and bl_info["in_100"]:
+            extra_warnings.insert(0, f"🚫 블랙리스트 등재({bl_info['base_date']} · 100% 집중상품): " + ", ".join(bl_info["reasons_100"]))
+        elif (not is_100_sel) and bl_info["in_50"]:
+            extra_warnings.insert(0, f"🚫 블랙리스트 등재({bl_info['base_date']} · 50% 일반상품): " + ", ".join(bl_info["reasons_50"]))
+        elif bl_info["in_50"] or bl_info["in_100"]:
+            other_tag = "100% 집중상품" if bl_info["in_100"] else "50% 일반상품"
+            other_rs = bl_info["reasons_100"] if bl_info["in_100"] else bl_info["reasons_50"]
+            extra_warnings.append(f"ℹ️ 타 상품군({other_tag}) 블랙리스트 등재({bl_info['base_date']}): " + ", ".join(other_rs))
+
     # 최근 중요이슈 기사 기반 선제 경보 연동
     news_summary_line = "중요이슈 기사 미탐지"
     if news_data and news_data.get("total_issue_cnt", 0) > 0:
@@ -3652,8 +4372,9 @@ def evaluate_integrated_rms(naver, dart, params, news_data=None, krx_cls=None):
         f"3. 시세요약: 전일종가 {fmt_num(naver['전일종가'],'원')} | 전일 시가총액 {fmt_num(mcap,'억원',1)} ({naver['전일시가총액_산출기준']}) | 5일평균거래량 {fmt_num(vol5,'주')} | 5일평균거래대금 {fmt_num(naver['5일평균거래대금_억원'],'억원',1)}",
         f"4. 공시현황: 감사의견 [{dart['감사의견']}] | 관리종목 [{dart['관리종목여부']}] | 환기종목 [{dart['투자환기여부']}] | CB {dart['cb_total_eok']:,.1f}억({cb_ratio:.1f}%) | 벌점 {pen_str}",
         f"5. 거래소(KRX) 분류기준: " + (krx_cls["krx_grade"] if krx_cls else "-") + " | 상폐(2026~2029): " + ("전 단계 통과" if not delist_future_fail_years else f"{', '.join(delist_future_fail_years)}년 미달 경고"),
-        f"6. 중요이슈 최근 기사: {news_summary_line}",
-        f"7. 최종 RMS 판정: ▶ {verdict}",
+        f"6. 블랙리스트 현황: {bl_summary_line}",
+        f"7. 중요이슈 최근 기사: {news_summary_line}",
+        f"8. 최종 RMS 판정: ▶ {verdict}",
     ]
     if absolute_fails:
         lines.append("   [1단계 절대불가 사유] " + "; ".join([f"{x[0]}({x[2]})" for x in absolute_fails]))
@@ -3858,6 +4579,50 @@ with st.sidebar:
     )
 
     st.divider()
+    st.subheader("🚫 블랙리스트 파일 관리")
+    bl_data = load_active_blacklist()
+    if bl_data.get("loaded"):
+        st.caption(
+            f"✅ 적용 중: **{bl_data['base_date']}** ({bl_data['source_label']})  \n"
+            f"📄 `{bl_data['filename']}`  \n"
+            f"• 50% 일반: **{bl_data['count_50']:,}종목** / 100% 집중: **{bl_data['count_100']:,}종목**"
+        )
+    elif bl_data.get("error"):
+        st.error(bl_data["error"])
+    else:
+        st.info("등록된 블랙리스트 엑셀 파일이 없습니다. 아래에서 업로드하거나 GitHub 저장소에 올려주세요.")
+
+    up_bl_file = st.file_uploader(
+        "최신 블랙리스트 파일 업데이트 (.xlsx)",
+        type=["xlsx"],
+        key="blacklist_xlsx_uploader",
+        help="새 날짜의 블랙리스트 .xlsx 파일을 올리면 화면 상단 및 전체 조회에 즉시 반영됩니다.",
+    )
+    if up_bl_file is not None:
+        up_bytes = up_bl_file.getvalue()
+        up_sig = f"{up_bl_file.name}|{len(up_bytes)}|{hashlib.sha256(up_bytes).hexdigest()[:12]}"
+        if st.session_state.get("last_bl_upload_sig") != up_sig:
+            try:
+                bl_data = save_uploaded_blacklist(up_bytes, up_bl_file.name)
+                st.session_state["last_bl_upload_sig"] = up_sig
+                try:
+                    st.toast(
+                        f"✅ 블랙리스트 업데이트 완료: {bl_data['base_date']} (50% {bl_data['count_50']:,} / 100% {bl_data['count_100']:,})",
+                        icon="✅",
+                    )
+                except Exception:
+                    pass
+                st.rerun()
+            except Exception as bl_err:
+                st.error(f"블랙리스트 업로드 파싱 실패: {bl_err}")
+
+    if bl_data.get("source_label") == "화면 업로드 적용":
+        if st.button("↩️ 저장소 기본 파일로 복원", use_container_width=True, key="btn_reset_bl_upload"):
+            clear_uploaded_blacklist()
+            st.session_state["last_bl_upload_sig"] = ""
+            st.rerun()
+
+    st.divider()
     st.subheader("⚖️ 스탁론 심사 파라미터")
     product_type = st.radio("상품 구분", ["일반상품", "100% 집중투자 상품"], index=0)
     loan_amount_eok = st.number_input("요청 대출금액 (억원)", min_value=0.0, max_value=100.0, value=1.0, step=0.5)
@@ -4035,8 +4800,9 @@ with st.spinner(f"⚡ [{initial_stock_name} ({target_code})] 네이버증권 · 
         "post_single_stock_pct": post_single_stock_pct,
         "post_blocked_pct": post_blocked_pct,
     }
+    bl_info = lookup_stock_in_blacklist(bl_data, target_code, naver["종목명"] or selected["name"])
     krx_cls = evaluate_krx_classification(naver, dart, news_data, rms_params)
-    rms = evaluate_integrated_rms(naver, dart, rms_params, news_data=news_data, krx_cls=krx_cls)
+    rms = evaluate_integrated_rms(naver, dart, rms_params, news_data=news_data, krx_cls=krx_cls, bl_info=bl_info)
 
 fetch_elapsed = time.perf_counter() - t_fetch_start
 
@@ -4085,11 +4851,28 @@ if not dart.get("dart_ok", False):
         show_dart_alert_popup(naver["종목명"], target_code, dart_err_reason)
 
 # ==============================================================================
+# 상단 블랙리스트 현황 배너 (기준일 · 50%/100% 등재여부 및 제한사유 즉시 표기)
+# ==============================================================================
+st.markdown(
+    render_blacklist_top_banner_html(bl_info, naver["종목명"], target_code, product_type),
+    unsafe_allow_html=True,
+)
+
+# ==============================================================================
 # 상단 통합 RMS 최종 판정 배너
 # ==============================================================================
 box_cls = f"verdict-{rms['level']}"
 pill_cls = "pill-red" if rms["level"] == "reject" else ("pill-amber" if rms["level"] == "caution" else "pill-green")
 alert_pills = "".join([f' &nbsp;<span class="pill-red">🚨 {b}</span>' for b in naver["네이버상태배지"]])
+if bl_info.get("loaded"):
+    if bl_info["status_key"] == "both":
+        alert_pills += f' &nbsp;<span class="pill-red">🚫 블랙리스트(50%·100% · {bl_info["base_date"]})</span>'
+    elif bl_info["status_key"] == "only_50":
+        alert_pills += f' &nbsp;<span class="pill-amber">🟠 블랙리스트(50%전용 · {bl_info["base_date"]})</span>'
+    elif bl_info["status_key"] == "only_100":
+        alert_pills += f' &nbsp;<span class="pill-amber">🟠 블랙리스트(100%전용 · {bl_info["base_date"]})</span>'
+    else:
+        alert_pills += f' &nbsp;<span class="pill-green">✅ 블랙리스트 미등재({bl_info["base_date"]})</span>' 
 if not dart.get("dart_ok", False):
     alert_pills += ' &nbsp;<span class="pill-amber">⚠️ Open DART 미조회</span>'
 if dart["감사의견_2연속미달"]:
