@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-스탁론 RMS 종목 리스크 실시간 심사 대시보드 v4.5 (비공개 구글 시트 방법A 서비스계정 · 블랙리스트_검색 + 권리락설정 2시트 실시간 연동)
+스탁론 RMS 종목 리스크 실시간 심사 대시보드 v4.6 (비공개 구글 시트 방법A · Google API 원본 오류 상세 진단 패널 탑재)
 - 반영 기준:
   1) [2025.01 관계기관 합동] 상장폐지 제도 개선방안 (2026~2029 시총/매출 단계별 상향, 2회 연속 감사의견 미달 즉시상폐,
      해소 시 실질심사, 분할재상장 존속법인 심사, 형식·실질 병행심사 및 개선기간/심의단계 축소)
@@ -1841,7 +1841,7 @@ def _b64url_encode(data_bytes):
     return base64.urlsafe_b64encode(data_bytes).rstrip(b"=").decode("ascii")
 
 
-def _get_google_sa_access_token(sa_info, session):
+def _get_google_sa_access_token(sa_info, session, force_refresh=False):
     """
     Google 서비스계정으로 OAuth2 Access Token 발급 (spreadsheets.readonly 단독 스코프 · 50분 캐시)
     - 1순위: google-auth 라이브러리
@@ -1852,9 +1852,10 @@ def _get_google_sa_access_token(sa_info, session):
     scope = "https://www.googleapis.com/auth/spreadsheets.readonly"
     tok_cache_key = ("google_sa_token_v44", sa_email, pk_hash)
 
-    hit, cached_tok = ttl_cache_get(tok_cache_key, ttl_sec=3000)
-    if hit and cached_tok:
-        return cached_tok
+    if not force_refresh:
+        hit, cached_tok = ttl_cache_get(tok_cache_key, ttl_sec=3000)
+        if hit and cached_tok:
+            return cached_tok
 
     # [엔진 A] google-auth 우선 사용
     try:
@@ -2132,6 +2133,55 @@ def parse_rights_lock_rows(rows, sheet_name=DEFAULT_RIGHTS_SHEET_NAME, today_str
     }
 
 
+class GoogleSheetsAPIError(RuntimeError):
+    """Google Sheets API 원본 오류(HTTP 코드·상태·원본 메시지·JSON 본문·호출 메타)를 보존하는 예외"""
+    def __init__(self, user_message, diag=None):
+        super().__init__(user_message)
+        self.user_message = str(user_message)
+        self.diag = dict(diag or {})
+
+
+def _render_gsheet_error_diag_ui(bl_data, key_prefix="gs_err"):
+    """사이드바·탭 공용: 구글 API 원본 오류 상세(HTTP 코드·원본 메시지·JSON·호출정보)를 화면에 표시"""
+    if not bl_data or bl_data.get("loaded"):
+        return
+    diag = bl_data.get("error_diag") or {}
+    if not diag:
+        return
+    http_st = diag.get("http_status")
+    api_st = diag.get("api_status") or "-"
+    api_msg = diag.get("api_message") or "-"
+    raw_body = diag.get("raw_body") or ""
+    hdr_lbl = (
+        f"🔍 구글 API 원본 오류 상세 (HTTP {http_st} · {api_st})"
+        if http_st else "🔍 구글 API 원본 오류 상세"
+    )
+    with st.expander(hdr_lbl, expanded=True):
+        meta_lines = []
+        if diag.get("sa_email"):
+            meta_lines.append(f"- **사용된 서비스계정:** `{diag['sa_email']}` ({diag.get('sa_src') or '-'})")
+        if diag.get("project_id"):
+            meta_lines.append(f"- **GCP 프로젝트 ID:** `{diag['project_id']}`")
+        if diag.get("sheet_id"):
+            meta_lines.append(f"- **요청 시트 ID:** `{diag['sheet_id']}`")
+        if diag.get("endpoint"):
+            meta_lines.append(f"- **호출 엔드포인트:** `{diag['endpoint']}`")
+        if diag.get("ranges"):
+            meta_lines.append(f"- **요청 범위:** `{', '.join(diag['ranges'])}`")
+        if http_st:
+            meta_lines.append(f"- **HTTP 상태코드 / API 상태:** `HTTP {http_st}` / `{api_st}`")
+        if diag.get("api_reason"):
+            meta_lines.append(f"- **세부 사유(reason):** `{diag['api_reason']}`")
+        if api_msg and api_msg != "-":
+            meta_lines.append(f"- **구글 원본 메시지:** `{api_msg}`")
+        if meta_lines:
+            st.markdown("\n".join(meta_lines))
+        if raw_body:
+            st.caption("구글 서버 원본 응답 (우측 상단 아이콘으로 복사 가능):")
+            lang = "json" if raw_body.lstrip().startswith("{") else None
+            st.code(raw_body, language=lang)
+
+
 def _fetch_google_sheet_via_service_account(
     sheet_id,
     target_sheet,
@@ -2140,39 +2190,117 @@ def _fetch_google_sheet_via_service_account(
     session,
     canonical_url,
     sa_src_desc="",
+    force_refresh=False,
 ):
     """
     [방법 A] Google 서비스계정 + Google Sheets API v4 REST 직접 호출
     - Drive API 불필요 (spreadsheets.readonly 단독 스코프 · 비공개/제한됨 시트 그대로 유지)
     - '블랙리스트_검색' + '권리락설정' 2개 시트를 values:batchGet 1회 호출로 동시 수신!
+    - 오류 발생 시 구글 서버 원본 JSON/메시지/사유(reason)를 누락 없이 보존
     """
-    token = _get_google_sa_access_token(sa_info, session)
-    auth_hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
     sa_email = sa_info.get("client_email", "")
     project_id = sa_info.get("project_id", "")
+    bl_sh = str(target_sheet or DEFAULT_BLACKLIST_SHEET_NAME or "블랙리스트_검색").strip()
+    rt_sh = str(rights_sheet or DEFAULT_RIGHTS_SHEET_NAME or "권리락설정").strip()
 
-    def _raise_api_err(resp):
+    try:
+        token = _get_google_sa_access_token(sa_info, session, force_refresh=force_refresh)
+    except Exception as tok_e:
+        raise GoogleSheetsAPIError(
+            str(tok_e),
+            diag={
+                "http_status": None,
+                "api_status": "OAUTH_TOKEN_ERROR",
+                "api_reason": type(tok_e).__name__,
+                "api_message": str(tok_e),
+                "raw_body": str(tok_e),
+                "endpoint": str(sa_info.get("token_uri") or "https://oauth2.googleapis.com/token"),
+                "sa_email": sa_email,
+                "sa_src": sa_src_desc,
+                "project_id": project_id,
+                "sheet_id": sheet_id,
+                "ranges": [f"'{bl_sh}'!A:G", f"'{rt_sh}'!A:K"],
+            },
+        )
+
+    auth_hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+
+    def _raise_api_err(resp, endpoint_label="", req_ranges_list=None):
         err_msg = ""
+        api_status = ""
+        api_reason = ""
+        activation_url = ""
+        raw_pretty = ""
         try:
-            err_obj = (resp.json() or {}).get("error") or {}
-            err_msg = str(err_obj.get("message") or "")
+            body_json = resp.json()
+            raw_pretty = json.dumps(body_json, ensure_ascii=False, indent=2)[:2000]
+            err_obj = (body_json or {}).get("error") or {}
+            err_msg = str(err_obj.get("message") or "").strip()
+            api_status = str(err_obj.get("status") or "").strip()
+            for det in (err_obj.get("details") or []):
+                if isinstance(det, dict):
+                    if not api_reason and det.get("reason"):
+                        api_reason = str(det.get("reason")).strip()
+                    meta_d = det.get("metadata") or {}
+                    if isinstance(meta_d, dict) and not activation_url and meta_d.get("activationUrl"):
+                        activation_url = str(meta_d.get("activationUrl")).strip()
+                    for lk in (det.get("links") or []):
+                        if isinstance(lk, dict) and not activation_url and lk.get("url"):
+                            activation_url = str(lk.get("url")).strip()
+            if not api_reason:
+                for e_item in (err_obj.get("errors") or []):
+                    if isinstance(e_item, dict) and e_item.get("reason"):
+                        api_reason = str(e_item.get("reason")).strip()
+                        break
         except Exception:
-            err_msg = (resp.text or "")[:200]
+            raw_pretty = (resp.text or "")[:1500]
+            err_msg = raw_pretty[:300]
+
+        diag_obj = {
+            "http_status": resp.status_code,
+            "api_status": api_status or f"HTTP_{resp.status_code}",
+            "api_reason": api_reason,
+            "api_message": err_msg,
+            "raw_body": raw_pretty,
+            "endpoint": endpoint_label,
+            "sa_email": sa_email,
+            "sa_src": sa_src_desc,
+            "project_id": project_id,
+            "sheet_id": sheet_id,
+            "ranges": list(req_ranges_list or []),
+        }
+
+        combined_low = f"{err_msg} {api_reason} {raw_pretty}".lower()
+        orig_brief = f"[원본: HTTP {resp.status_code} / {api_status or api_reason or 'ERROR'}] {err_msg or raw_pretty[:180]}"
+
         if resp.status_code == 403:
-            if "sheets.googleapis.com" in err_msg or "has not been used" in err_msg or "disabled" in err_msg:
-                en_url = (
+            if any(k in combined_low for k in ("sheets.googleapis.com", "has not been used", "service_disabled", "accessnotconfigured", "disabled")):
+                en_url = activation_url or (
                     f"https://console.cloud.google.com/apis/library/sheets.googleapis.com?project={project_id}"
                     if project_id else "https://console.cloud.google.com/apis/library/sheets.googleapis.com"
                 )
-                raise RuntimeError(
-                    f"Google Sheets API가 비활성화되어 있습니다. 아래 링크에서 [사용(ENABLE)] 후 1~2분 뒤 다시 시도해 주세요: {en_url}"
+                raise GoogleSheetsAPIError(
+                    f"Google Sheets API가 비활성화되어 있습니다. 아래 링크에서 [사용(ENABLE)] 후 1~2분 뒤 다시 시도해 주세요: {en_url}\n{orig_brief}",
+                    diag=diag_obj,
                 )
-            raise RuntimeError(
-                f"비공개 구글 시트 열람 권한이 없습니다. 시트 우측 상단 [공유]에서 아래 서비스계정 이메일을 '뷰어'로 추가해 주세요: {sa_email}"
+            if "insufficient" in combined_low and "scope" in combined_low:
+                raise GoogleSheetsAPIError(
+                    f"Google OAuth2 스코프 권한이 부족합니다.\n{orig_brief}",
+                    diag=diag_obj,
+                )
+            raise GoogleSheetsAPIError(
+                f"비공개 구글 시트 열람 권한이 없습니다(403). 시트 우측 상단 [공유]에서 아래 서비스계정 이메일({sa_email})이 '뷰어'로 저장되었는지 확인해 주세요.\n{orig_brief}",
+                diag=diag_obj,
             )
         if resp.status_code == 404:
-            raise RuntimeError("지정한 구글 스프레드시트를 찾을 수 없습니다. URL(시트 ID)을 확인해 주세요.")
-        raise RuntimeError(f"Google Sheets API 오류 (HTTP {resp.status_code}): {err_msg[:180]}")
+            raise GoogleSheetsAPIError(
+                f"지정한 구글 스프레드시트를 찾을 수 없습니다(404). URL(시트 ID)을 확인해 주세요.\n{orig_brief}",
+                diag=diag_obj,
+            )
+        raise GoogleSheetsAPIError(
+            f"Google Sheets API 오류 발생\n{orig_brief}",
+            diag=diag_obj,
+        )
 
     def _pad_rows(values_2d, width):
         return [
@@ -2181,15 +2309,12 @@ def _fetch_google_sheet_via_service_account(
             if any(str(x).strip() for x in r)
         ]
 
-    bl_sh = str(target_sheet or DEFAULT_BLACKLIST_SHEET_NAME or "블랙리스트_검색").strip()
-    rt_sh = str(rights_sheet or DEFAULT_RIGHTS_SHEET_NAME or "권리락설정").strip()
-
     # [1차 Fast Path] '블랙리스트_검색'!A:G + '권리락설정'!A:K 단 1회 batchGet 동시 조회
     batch_url = f"https://sheets.googleapis.com/v4/spreadsheets/{sheet_id}/values:batchGet"
-    req_ranges = [("ranges", f"'{bl_sh}'!A:G")]
+    req_range_strs = [f"'{bl_sh}'!A:G"]
     if rt_sh and rt_sh != bl_sh:
-        req_ranges.append(("ranges", f"'{rt_sh}'!A:K"))
-    req_params = req_ranges + [("valueRenderOption", "FORMATTED_VALUE")]
+        req_range_strs.append(f"'{rt_sh}'!A:K")
+    req_params = [("ranges", r_s) for r_s in req_range_strs] + [("valueRenderOption", "FORMATTED_VALUE")]
 
     r_batch = session.get(batch_url, params=req_params, headers=auth_hdrs, timeout=(4.0, 18.0))
     if r_batch.status_code == 200:
@@ -2205,10 +2330,11 @@ def _fetch_google_sheet_via_service_account(
             )
             if parsed.get("loaded"):
                 parsed["auth_email"] = sa_email
+                parsed["error_diag"] = {}
                 parsed["rights"] = parse_rights_lock_rows(rt_rows, sheet_name=rt_sh)
                 return parsed
     elif r_batch.status_code in (401, 403, 404):
-        _raise_api_err(r_batch)
+        _raise_api_err(r_batch, endpoint_label="sheets.v4.values:batchGet (1차)", req_ranges_list=req_range_strs)
 
     # [2차 폴백] 시트명이 일부 다르거나 2시트(50%/100%) 구조인 경우 메타데이터로 시트명 자동 탐색 후 batchGet
     meta_url = f"https://sheets.googleapis.com/v4/spreadsheets/{sheet_id}"
@@ -2219,7 +2345,7 @@ def _fetch_google_sheet_via_service_account(
         timeout=(4.0, 12.0),
     )
     if r_meta.status_code != 200:
-        _raise_api_err(r_meta)
+        _raise_api_err(r_meta, endpoint_label="sheets.v4.spreadsheets.get (메타데이터)", req_ranges_list=req_range_strs)
 
     titles = [
         str((sh_p.get("properties") or {}).get("title") or "").strip()
@@ -2241,6 +2367,7 @@ def _fetch_google_sheet_via_service_account(
     if matched_rt:
         fetch_spec.append((matched_rt, 11, f"'{matched_rt}'!A:K", "rt"))
 
+    req_range_strs2 = [sp[2] for sp in fetch_spec]
     r_batch2 = session.get(
         batch_url,
         params=[("ranges", sp[2]) for sp in fetch_spec] + [("valueRenderOption", "FORMATTED_VALUE")],
@@ -2248,7 +2375,7 @@ def _fetch_google_sheet_via_service_account(
         timeout=(4.0, 18.0),
     )
     if r_batch2.status_code != 200:
-        _raise_api_err(r_batch2)
+        _raise_api_err(r_batch2, endpoint_label="sheets.v4.values:batchGet (2차)", req_ranges_list=req_range_strs2)
 
     bl_sheets_dict = {}
     rt_rows_got = []
@@ -2270,6 +2397,7 @@ def _fetch_google_sheet_via_service_account(
         sheet_url=canonical_url,
     )
     parsed["auth_email"] = sa_email
+    parsed["error_diag"] = {}
     parsed["rights"] = parse_rights_lock_rows(rt_rows_got, sheet_name=matched_rt or rt_sh)
     return parsed
 
@@ -2279,6 +2407,7 @@ def _fetch_blacklist_from_google_sheet_raw(
     preferred_sheet=DEFAULT_BLACKLIST_SHEET_NAME,
     rights_sheet=DEFAULT_RIGHTS_SHEET_NAME,
     sa_json_override="",
+    force_refresh=False,
 ):
     """
     구글 스프레드시트 2개 시트('블랙리스트_검색' + '권리락설정') 실시간 조회:
@@ -2297,6 +2426,7 @@ def _fetch_blacklist_from_google_sheet_raw(
         "updated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "error": "",
         "error_kind": "",
+        "error_diag": {},
     }
 
     sheet_id = _extract_google_sheet_id(sheet_url_or_id)
@@ -2319,11 +2449,36 @@ def _fetch_blacklist_from_google_sheet_raw(
         empty_err["auth_email"] = sa_info.get("client_email", "")
         try:
             return _fetch_google_sheet_via_service_account(
-                sheet_id, target_sheet, rt_sh_use, sa_info, session, canonical_url, sa_src_desc=sa_src_desc
+                sheet_id,
+                target_sheet,
+                rt_sh_use,
+                sa_info,
+                session,
+                canonical_url,
+                sa_src_desc=sa_src_desc,
+                force_refresh=force_refresh,
             )
+        except GoogleSheetsAPIError as gse:
+            empty_err["error"] = gse.user_message
+            empty_err["error_kind"] = "sa_auth"
+            empty_err["error_diag"] = gse.diag
+            return empty_err
         except Exception as e:
             empty_err["error"] = str(e)
             empty_err["error_kind"] = "sa_auth"
+            empty_err["error_diag"] = {
+                "http_status": None,
+                "api_status": type(e).__name__,
+                "api_reason": "",
+                "api_message": str(e),
+                "raw_body": repr(e),
+                "endpoint": "service_account",
+                "sa_email": sa_info.get("client_email", ""),
+                "sa_src": sa_src_desc,
+                "project_id": sa_info.get("project_id", ""),
+                "sheet_id": sheet_id,
+                "ranges": [f"'{target_sheet}'!A:G", f"'{rt_sh_use}'!A:K"],
+            }
             return empty_err
 
     # [2순위 폴백] 서비스계정 미등록 시 공개 링크 조회 시도 (2시트 동시 시도)
@@ -2358,6 +2513,7 @@ def _fetch_blacklist_from_google_sheet_raw(
                     except Exception:
                         pass
                     parsed["rights"] = rt_bundle
+                    parsed["error_diag"] = {}
                     return parsed
         elif r_csv.status_code in (401, 403) or _is_google_login_or_error_html(r_csv.content):
             is_private_detected = True
@@ -2381,6 +2537,7 @@ def _fetch_blacklist_from_google_sheet_raw(
                     parse_rights_lock_rows(sheets_dict.get(matched_rt_sh, []), sheet_name=matched_rt_sh)
                     if matched_rt_sh else _empty_rights_bundle(rt_sh_use)
                 )
+                parsed["error_diag"] = {}
                 return parsed
         elif r_xl.status_code in (401, 403) or _is_google_login_or_error_html(r_xl.content):
             is_private_detected = True
@@ -2420,7 +2577,7 @@ def load_active_blacklist(
     auth_sig = hashlib.sha256(
         f"{sa_ov[:80]}|{bool(get_secret_or_env('GOOGLE_SERVICE_ACCOUNT_B64',''))}|{bool(get_secret_or_env('GOOGLE_SERVICE_ACCOUNT_JSON',''))}|{bool(get_secret_or_env('GOOGLE_SA_CLIENT_EMAIL',''))}".encode("utf-8")
     ).hexdigest()[:12]
-    cache_key = ("bl_gsheet_v45", _extract_google_sheet_id(url_use) or url_use, sh_use, rt_use, auth_sig)
+    cache_key = ("bl_gsheet_v46", _extract_google_sheet_id(url_use) or url_use, sh_use, rt_use, auth_sig)
 
     if not force_refresh:
         hit, cached = ttl_cache_get(cache_key, ttl_sec=600)
@@ -2432,6 +2589,7 @@ def load_active_blacklist(
         preferred_sheet=sh_use,
         rights_sheet=rt_use,
         sa_json_override=sa_ov,
+        force_refresh=force_refresh,
     )
     if parsed.get("loaded"):
         ttl_cache_set(cache_key, parsed, max_entries=160)
@@ -3615,6 +3773,7 @@ def render_blacklist_explorer_tab(
     """'🚫 블랙리스트 전체 조회' 전용 탭 렌더링 (비공개 구글 시트 방법 A · 수동락/자동락 분류 · 네이버 시세 엑셀 내보내기)"""
     if not bl_data or not bl_data.get("loaded"):
         st.error(bl_data.get("error") or "구글 스프레드시트에서 블랙리스트를 불러오지 못했습니다.")
+        _render_gsheet_error_diag_ui(bl_data, key_prefix="tab2_bl")
         if bl_data.get("auth_email"):
             st.markdown("**👉 비공개 구글 시트 `[공유]` → **`뷰어`**로 추가할 서비스계정 이메일:**")
             st.code(bl_data["auth_email"], language=None)
@@ -4324,6 +4483,7 @@ def render_rights_lock_tab(
     rt_bundle = (bl_data or {}).get("rights") or _empty_rights_bundle(rights_sheet)
     if not bl_data or not bl_data.get("loaded"):
         st.error(bl_data.get("error") or "구글 스프레드시트에서 권리락설정 데이터를 불러오지 못했습니다.")
+        _render_gsheet_error_diag_ui(bl_data, key_prefix="tab3_rt")
         if bl_data.get("auth_email"):
             st.markdown("**👉 비공개 구글 시트 `[공유]` → **`뷰어`**로 추가할 서비스계정 이메일:**")
             st.code(bl_data["auth_email"], language=None)
@@ -7539,6 +7699,7 @@ with st.sidebar:
         )
     elif bl_data.get("error"):
         st.error(bl_data["error"])
+        _render_gsheet_error_diag_ui(bl_data, key_prefix="sidebar_bl")
 
     st.divider()
     st.subheader("⚖️ 스탁론 심사 파라미터")
