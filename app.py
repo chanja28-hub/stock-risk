@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-스탁론 RMS 종목 리스크 실시간 심사 대시보드 v4.0 (블랙리스트 상단 표기 · 전체 조회/사유별 필터/엑셀 내보내기 탭 탑재)
+스탁론 RMS 종목 리스크 실시간 심사 대시보드 v4.1 (블랙리스트 수동락·자동락 분류 · 네이버 실시간 시세 병합 엑셀 내보내기)
 - 반영 기준:
   1) [2025.01 관계기관 합동] 상장폐지 제도 개선방안 (2026~2029 시총/매출 단계별 상향, 2회 연속 감사의견 미달 즉시상폐,
      해소 시 실질심사, 분할재상장 존속법인 심사, 형식·실질 병행심사 및 개선기간/심의단계 축소)
@@ -1627,13 +1627,52 @@ def load_active_blacklist():
     }
 
 
+def _is_manual_lock_reason(reason):
+    """사유 문구가 수동락(시스템 제한/별도 지정)에 해당하는지 판별"""
+    s = str(reason or "").strip()
+    return ("시스템 제한" in s) or ("시스템제한" in s) or ("수동" in s) or ("별도" in s)
+
+
+def _classify_lock_type(reasons_iter):
+    """
+    종목의 제한사유 집합을 수동락(시스템제한) vs 자동락(조건·규정)으로 분류
+    반환: (lock_key, lock_label, has_manual, has_auto)
+    """
+    rlist = [str(x).strip() for x in (reasons_iter or []) if str(x).strip()]
+    if not rlist:
+        return "none", "✅ 미등재", False, False
+    has_manual = any(_is_manual_lock_reason(r) for r in rlist)
+    has_auto = any(not _is_manual_lock_reason(r) for r in rlist)
+    if has_manual and has_auto:
+        return "both_lock", "🔗 복합락 (수동+자동)", True, True
+    if has_manual:
+        return "manual_only", "🔒 수동락 (시스템제한 단독)", True, False
+    return "auto_only", "⚡ 자동락 (조건규정 단독)", False, True
+
+
+def _classify_reason_group(reason):
+    """개별 제한사유를 RMS 실무 대분류 사유군으로 매핑"""
+    s = str(reason or "").strip()
+    if _is_manual_lock_reason(s):
+        return "🔒 수동락 (시스템제한)"
+    if any(k in s for k in ("시가총액", "거래대금", "거래량", "액면가")):
+        return "📉 시장·유동성 자동락"
+    if any(k in s for k in ("관리종목", "환기", "경고", "위험", "단기과열", "적자", "상승", "급등")):
+        return "🚨 거래소경보·재무 자동락"
+    if any(k in s for k in ("합병", "분할", "감자", "권리")):
+        return "📋 권리·기업이벤트 자동락"
+    return "⚡ 기타 조건 자동락"
+
+
 def lookup_stock_in_blacklist(bl_data, code, stock_name=""):
-    """조회 종목의 50%(일반) / 100%(집중) 블랙리스트 등재 여부 및 사유 조회"""
+    """조회 종목의 50%(일반) / 100%(집중) 블랙리스트 등재 여부 · 수동락/자동락 구분 · 사유 조회"""
     if not bl_data or not bl_data.get("loaded"):
         return {
             "loaded": False, "base_date": "-", "filename": "",
             "in_50": False, "reasons_50": [], "hold_50": False,
             "in_100": False, "reasons_100": [], "hold_100": False,
+            "lock_key": "none", "lock_label": "미연동",
+            "has_manual": False, "has_auto": False,
             "status_key": "unloaded", "short_label": "파일 미등록",
         }
 
@@ -1657,6 +1696,9 @@ def lookup_stock_in_blacklist(bl_data, code, stock_name=""):
     r100 = list(rec100["reasons"]) if in_100 else []
     h50 = bool(rec50.get("hold_blocked")) if in_50 else False
     h100 = bool(rec100.get("hold_blocked")) if in_100 else False
+
+    union_reasons = list(dict.fromkeys(r50 + r100))
+    lock_key, lock_label, has_manual, has_auto = _classify_lock_type(union_reasons)
 
     if in_50 and in_100:
         status_key = "both"
@@ -1684,13 +1726,17 @@ def lookup_stock_in_blacklist(bl_data, code, stock_name=""):
         "in_100": in_100,
         "reasons_100": r100,
         "hold_100": h100,
+        "lock_key": lock_key,
+        "lock_label": lock_label,
+        "has_manual": has_manual,
+        "has_auto": has_auto,
         "status_key": status_key,
         "short_label": short_label,
     }
 
 
 def render_blacklist_top_banner_html(bl_info, stock_name, stock_code, product_type):
-    """화면 최상단에 조회 종목의 블랙리스트 등재 여부(50%/100%)와 기준일·사유를 반응형 카드로 렌더링"""
+    """화면 최상단에 조회 종목의 블랙리스트 등재 여부(50%/100%)·수동락/자동락 구분·사유를 반응형 카드로 렌더링"""
     if not bl_info.get("loaded"):
         return (
             '<div class="bl-panel bl-panel-empty">'
@@ -1711,6 +1757,15 @@ def render_blacklist_top_banner_html(bl_info, stock_name, stock_code, product_ty
     else:
         panel_cls = "bl-panel bl-panel-clear"
         top_pill = f'<span class="pill-green">{html.escape(bl_info["short_label"])}</span>'
+
+    lock_pill = ""
+    lk = bl_info.get("lock_key", "none")
+    if lk == "manual_only":
+        lock_pill = f' &nbsp;<span class="pill-purple">{html.escape(bl_info["lock_label"])}</span>'
+    elif lk == "auto_only":
+        lock_pill = f' &nbsp;<span class="pill-navy">{html.escape(bl_info["lock_label"])}</span>'
+    elif lk == "both_lock":
+        lock_pill = f' &nbsp;<span class="pill-amber">{html.escape(bl_info["lock_label"])}</span>'
 
     def _tags_html(is_in, reasons):
         if not is_in:
@@ -1758,7 +1813,7 @@ def render_blacklist_top_banner_html(bl_info, stock_name, stock_code, product_ty
         f'<div class="bl-header">'
         f'<div class="bl-title">🚫 스탁론 블랙리스트 현황 — {html.escape(str(stock_name))} ({html.escape(str(stock_code))})'
         f'<span class="bl-meta">{html.escape(meta_txt)}</span></div>'
-        f'<div>{top_pill}</div>'
+        f'<div>{top_pill}{lock_pill}</div>'
         f'</div>'
         f'<div class="bl-grid">'
         f'<div class="{c50_cls}">'
@@ -1772,7 +1827,6 @@ def render_blacklist_top_banner_html(bl_info, stock_name, stock_code, product_ty
         f'</div>'
         f'</div>'
     )
-
 
 
 NON_STOCK_BL_REGEX = re.compile(
@@ -1789,27 +1843,292 @@ def _is_non_stock_name(name):
     return bool(NON_STOCK_BL_REGEX.search(str(name or "").strip()))
 
 
+# ==============================================================================
+# 0.6 네이버증권 전종목 실시간 시세 일괄 스냅샷 엔진 (KOSPI/KOSDAQ/ETF/ETN + 폴링 폴백)
+# ==============================================================================
+def _parse_naver_mv_item(it, market_label):
+    code = str(it.get("itemCode") or it.get("reutersCode") or "").strip().upper()
+    if len(code) != 6:
+        return None, None
+    price = parse_number(it.get("closePrice"))
+    ratio = parse_number(it.get("fluctuationsRatio"))
+    comp_cd = str((it.get("compareToPreviousPrice") or {}).get("code", ""))
+    if pd.notna(ratio) and comp_cd in ("4", "5") and ratio > 0:
+        ratio = -ratio
+
+    raw_mv = it.get("marketValue")
+    mv_eok = np.nan
+    if raw_mv is not None and str(raw_mv).strip() != "":
+        s_mv = str(raw_mv).strip()
+        if any(k in s_mv for k in ("조", "억", "백만")):
+            mv_eok = parse_korean_amount_eok(s_mv)
+        else:
+            num_mv = parse_number(s_mv)
+            if pd.notna(num_mv):
+                mv_eok = round(num_mv / 1e8, 1) if num_mv >= 1e9 else round(num_mv, 1)
+    if pd.isna(mv_eok) and it.get("marketValueHangeul"):
+        mv_eok = parse_korean_amount_eok(it.get("marketValueHangeul"))
+
+    vol = parse_number(it.get("accumulatedTradingVolume"))
+    val_raw = parse_number(it.get("accumulatedTradingValue"))
+    # 네이버 marketValue API의 accumulatedTradingValue는 백만원 단위 (1억 = 100백만)
+    val_eok = round(val_raw / 100.0, 2) if pd.notna(val_raw) else np.nan
+
+    return code, {
+        "시장구분": market_label,
+        "현재가(원)": price,
+        "등락률(%)": round(ratio, 2) if pd.notna(ratio) else np.nan,
+        "시가총액(억원)": mv_eok,
+        "거래량(주)": vol,
+        "거래대금(억원)": val_eok,
+    }
+
+
+def _fetch_naver_market_snapshot_raw():
+    """
+    네이버증권 공식 시가총액·ETF·ETN 전체 목록 API를 병렬 호출해 전종목 실시간 시세 맵 구축
+    (코스피 + 코스닥 + ETF + ETN 일괄 ~2~3초, 5분 캐시)
+    """
+    session = get_http_sessions()["naver"]
+    quotes = {}
+
+    def _fetch_mv_page(market_eng, page_no):
+        try:
+            r = session.get(
+                f"https://m.stock.naver.com/api/stocks/marketValue/{market_eng}",
+                params={"page": page_no, "pageSize": 100},
+                headers=API_HEADERS,
+                timeout=(2.5, 5.0),
+            )
+            if r.status_code == 200:
+                return r.json()
+        except Exception:
+            pass
+        return None
+
+    def _fetch_etf_or_etn(endpoint, market_label):
+        out_m = {}
+        try:
+            r = session.get(
+                f"https://finance.naver.com/api/sise/{endpoint}",
+                headers=PC_HEADERS,
+                timeout=(2.5, 5.0),
+            )
+            if r.status_code != 200:
+                return out_m
+            j = r.json()
+            res = j.get("result") or {}
+            items = res.get("etfItemList") or res.get("etnItemList") or []
+            for it in items:
+                code = str(it.get("itemcode") or "").strip().upper()
+                if len(code) != 6:
+                    continue
+                price = parse_number(it.get("nowVal"))
+                ratio = parse_number(it.get("changeRate"))
+                risefall = str(it.get("risefall") or "")
+                if pd.notna(ratio) and risefall in ("4", "5") and ratio > 0:
+                    ratio = -ratio
+                mv_eok = parse_number(it.get("marketSum"))
+                vol = parse_number(it.get("quant"))
+                # 네이버 ETF/ETN API의 amonut 필드는 백만원 단위
+                amt_raw = parse_number(it.get("amonut") if "amonut" in it else it.get("amount"))
+                val_eok = round(amt_raw / 100.0, 2) if pd.notna(amt_raw) else np.nan
+                out_m[code] = {
+                    "시장구분": market_label,
+                    "현재가(원)": price,
+                    "등락률(%)": round(ratio, 2) if pd.notna(ratio) else np.nan,
+                    "시가총액(억원)": round(mv_eok, 1) if pd.notna(mv_eok) else np.nan,
+                    "거래량(주)": vol,
+                    "거래대금(억원)": val_eok,
+                }
+        except Exception:
+            pass
+        return out_m
+
+    # Phase 1: KOSPI p1, KOSDAQ p1, ETF 전체, ETN 전체 동시 호출
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_kp1 = pool.submit(_fetch_mv_page, "KOSPI", 1)
+        f_kq1 = pool.submit(_fetch_mv_page, "KOSDAQ", 1)
+        f_etf = pool.submit(_fetch_etf_or_etn, "etfItemList.nhn", "ETF")
+        f_etn = pool.submit(_fetch_etf_or_etn, "etnItemList.nhn", "ETN")
+
+        kp1 = f_kp1.result() or {}
+        kq1 = f_kq1.result() or {}
+        etf_map = f_etf.result() or {}
+        etn_map = f_etn.result() or {}
+
+    quotes.update(etf_map)
+    quotes.update(etn_map)
+
+    extra_tasks = []
+    for m_eng, m_kor, p1_data in (("KOSPI", "코스피", kp1), ("KOSDAQ", "코스닥", kq1)):
+        for it in (p1_data.get("stocks") or []):
+            cd, rec = _parse_naver_mv_item(it, m_kor)
+            if cd:
+                quotes[cd] = rec
+        total_cnt = int(p1_data.get("totalCount") or 0)
+        if total_cnt > 100:
+            max_p = min((total_cnt + 99) // 100, 35)
+            for pno in range(2, max_p + 1):
+                extra_tasks.append((m_eng, m_kor, pno))
+
+    # Phase 2: 나머지 KOSPI/KOSDAQ 페이지 일괄 병렬 수집
+    if extra_tasks:
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            futs = {
+                pool.submit(_fetch_mv_page, m_eng, pno): m_kor
+                for m_eng, m_kor, pno in extra_tasks
+            }
+            for fut in as_completed(futs):
+                m_kor = futs[fut]
+                pdata = fut.result() or {}
+                for it in (pdata.get("stocks") or []):
+                    cd, rec = _parse_naver_mv_item(it, m_kor)
+                    if cd:
+                        quotes[cd] = rec
+
+    return {
+        "quotes": quotes,
+        "fetched_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "count": len(quotes),
+    }
+
+
+def _fetch_naver_polling_batch(codes):
+    """스냅샷 미매칭 종목(코넥스·특수종목 등)용 네이버 실시간 배치 폴링 보완 (최대 40종목/요청)"""
+    if not codes:
+        return {}
+    session = get_http_sessions()["naver"]
+    target_codes = list(dict.fromkeys([str(c).strip().upper() for c in codes if len(str(c).strip()) == 6]))[:400]
+    batches = [target_codes[i:i + 40] for i in range(0, len(target_codes), 40)]
+    out_q = {}
+
+    def _call_batch(b_codes):
+        loc = {}
+        try:
+            q_str = "SERVICE_ITEM:" + ",".join(b_codes)
+            r = session.get(
+                "https://polling.finance.naver.com/api/realtime",
+                params={"query": q_str},
+                headers=PC_HEADERS,
+                timeout=(2.5, 4.5),
+            )
+            if r.status_code != 200:
+                return loc
+            areas = (r.json().get("result") or {}).get("areas") or []
+            for area in areas:
+                for it in (area.get("datas") or []):
+                    cd = str(it.get("cd") or "").strip().upper()
+                    if len(cd) != 6:
+                        continue
+                    nv = parse_number(it.get("nv"))
+                    cr = parse_number(it.get("cr"))
+                    rf = str(it.get("rf") or "")
+                    if pd.notna(cr) and rf in ("4", "5") and cr > 0:
+                        cr = -cr
+                    aq = parse_number(it.get("aq"))
+                    aa = parse_number(it.get("aa"))
+                    mt = str(it.get("mt") or "")
+                    mkt_lbl = "코스피" if mt == "0" else ("코스닥" if mt == "1" else "기타")
+                    loc[cd] = {
+                        "시장구분": mkt_lbl,
+                        "현재가(원)": nv,
+                        "등락률(%)": round(cr, 2) if pd.notna(cr) else np.nan,
+                        "시가총액(억원)": np.nan,
+                        "거래량(주)": aq,
+                        "거래대금(억원)": round(aa / 1e8, 2) if pd.notna(aa) else np.nan,
+                    }
+        except Exception:
+            pass
+        return loc
+
+    with ThreadPoolExecutor(max_workers=min(6, len(batches))) as pool:
+        for res_b in pool.map(_call_batch, batches):
+            out_q.update(res_b)
+    return out_q
+
+
+def fetch_naver_live_quotes_for_blacklist(codes, force_refresh=False):
+    """블랙리스트 종목 코드 리스트에 대한 네이버 실시간 시세 맵 반환 (5분 캐시)"""
+    cache_key = ("naver_market_snapshot_v41",)
+    snap = None
+    if not force_refresh:
+        hit, cached = ttl_cache_get(cache_key, ttl_sec=300)
+        if hit:
+            snap = cached
+    if snap is None:
+        snap = _fetch_naver_market_snapshot_raw()
+        if snap["count"] > 0:
+            ttl_cache_set(cache_key, snap, max_entries=160)
+
+    quotes_map = dict(snap["quotes"])
+    missing = [c for c in codes if c not in quotes_map]
+    if missing:
+        fb_map = _fetch_naver_polling_batch(missing)
+        quotes_map.update(fb_map)
+
+    return {
+        "quotes": quotes_map,
+        "fetched_at": snap["fetched_at"],
+        "snapshot_count": snap["count"],
+    }
+
+
+def attach_live_quotes_to_df(df, quotes_map):
+    """필터링된 블랙리스트 DataFrame에 네이버 실시간 시세 컬럼 병합"""
+    out = df.copy()
+    mkt_l, prc_l, chg_l, mv_l, vol_l, val_l = [], [], [], [], [], []
+    matched = 0
+    for code in out["종목코드"]:
+        q = quotes_map.get(code)
+        if q:
+            matched += 1
+            mkt_l.append(q.get("시장구분") or "-")
+            prc_l.append(q.get("현재가(원)", np.nan))
+            chg_l.append(q.get("등락률(%)", np.nan))
+            mv_l.append(q.get("시가총액(억원)", np.nan))
+            vol_l.append(q.get("거래량(주)", np.nan))
+            val_l.append(q.get("거래대금(억원)", np.nan))
+        else:
+            mkt_l.append("-")
+            prc_l.append(np.nan)
+            chg_l.append(np.nan)
+            mv_l.append(np.nan)
+            vol_l.append(np.nan)
+            val_l.append(np.nan)
+
+    out["시장구분"] = mkt_l
+    out["현재가(원)"] = prc_l
+    out["등락률(%)"] = chg_l
+    out["시가총액(억원)"] = mv_l
+    out["거래량(주)"] = vol_l
+    out["거래대금(억원)"] = val_l
+    return out, matched
+
+
 def build_blacklist_explorer_bundle(bl_data):
     """
-    현재 활성 블랙리스트(50%/100%)를 전체 조회·사유별 필터링·집계용 통합 DataFrame으로 구축 (TTL 캐시)
+    현재 활성 블랙리스트(50%/100%)를 전체 조회·수동락/자동락 분류·사유별 필터링용 통합 DataFrame으로 구축
     """
     if not bl_data or not bl_data.get("loaded"):
         empty_df = pd.DataFrame(columns=[
-            "종목코드", "종목명", "등재상품구분", "제한유형", "제한사유수",
-            "50%(일반) 사유", "100%(집중) 사유", "통합제한사유",
+            "종목코드", "종목명", "등재상품구분", "락구분", "제한유형",
+            "제한사유수", "사유그룹", "50%(일반) 사유", "100%(집중) 사유", "통합제한사유",
         ])
         return {
             "df": empty_df,
-            "reason_summary_df": pd.DataFrame(columns=["제한사유", "전체 고유종목수", "50%(일반) 종목수", "100%(집중) 종목수", "비중(%)"]),
+            "reason_summary_df": pd.DataFrame(columns=["사유그룹", "제한사유", "전체 고유종목수", "50%(일반) 종목수", "100%(집중) 종목수", "비중(%)"]),
+            "lock_summary_df": pd.DataFrame(columns=["락 분류", "고유종목수", "50%(일반) 포함", "100%(집중) 포함", "비중(%)"]),
             "reason_options": [],
             "stats": {
-                "total_unique": 0, "both_cnt": 0, "only_50_cnt": 0,
-                "only_100_cnt": 0, "hold_cnt": 0, "stock_only_cnt": 0,
+                "total_unique": 0, "both_cnt": 0, "only_50_cnt": 0, "only_100_cnt": 0,
+                "hold_cnt": 0, "stock_only_cnt": 0,
+                "manual_only_cnt": 0, "auto_only_cnt": 0, "both_lock_cnt": 0,
             },
         }
 
     cache_key = (
-        "bl_explorer_bundle_v40",
+        "bl_explorer_bundle_v41",
         bl_data.get("filename", ""),
         bl_data.get("base_date", ""),
         bl_data.get("source_label", ""),
@@ -1832,6 +2151,9 @@ def build_blacklist_explorer_bundle(bl_data):
     only_100_cnt = 0
     hold_cnt = 0
     stock_only_cnt = 0
+    manual_only_cnt = 0
+    auto_only_cnt = 0
+    both_lock_cnt = 0
 
     for c in all_codes:
         r50 = m50.get(c)
@@ -1855,6 +2177,17 @@ def build_blacklist_explorer_bundle(bl_data):
         rset = frozenset(union_r)
         r50_set = frozenset(l50)
         r100_set = frozenset(l100)
+
+        lock_key, lock_label, has_manual, has_auto = _classify_lock_type(union_r)
+        if lock_key == "manual_only":
+            manual_only_cnt += 1
+        elif lock_key == "auto_only":
+            auto_only_cnt += 1
+        elif lock_key == "both_lock":
+            both_lock_cnt += 1
+
+        reason_groups = list(dict.fromkeys([_classify_reason_group(rs) for rs in union_r]))
+        reason_groups_str = ", ".join([g.split(" ", 1)[-1] for g in reason_groups]) if reason_groups else "-"
 
         hold = (bool(r50.get("hold_blocked")) if in50 else False) or (bool(r100.get("hold_blocked")) if in100 else False)
         if hold:
@@ -1881,8 +2214,10 @@ def build_blacklist_explorer_bundle(bl_data):
             "종목코드": c,
             "종목명": nm,
             "등재상품구분": grp,
+            "락구분": lock_label,
             "제한유형": "⛔ 매수·보유불가" if hold else "🚫 매수불가",
             "제한사유수": len(union_r),
+            "사유그룹": reason_groups_str,
             "50%(일반) 사유": s50,
             "100%(집중) 사유": s100,
             "통합제한사유": s_all,
@@ -1890,10 +2225,13 @@ def build_blacklist_explorer_bundle(bl_data):
             "_in_100": in100,
             "_hold_blocked": hold,
             "_is_non_stock": is_non_st,
+            "_lock_key": lock_key,
+            "_has_manual": has_manual,
+            "_has_auto": has_auto,
             "_reasons_set": rset,
             "_r50_set": r50_set,
             "_r100_set": r100_set,
-            "_search_blob": f"{c} {nm} {s_all}".upper(),
+            "_search_blob": f"{c} {nm} {lock_label} {reason_groups_str} {s_all}".upper(),
         })
 
     df = pd.DataFrame(rows)
@@ -1902,6 +2240,7 @@ def build_blacklist_explorer_bundle(bl_data):
     sorted_reasons = sorted(reason_counts.items(), key=lambda kv: (-kv[1][0], kv[0]))
     reason_summary_rows = [
         {
+            "사유그룹": _classify_reason_group(rs),
             "제한사유": rs,
             "전체 고유종목수": cnts[0],
             "50%(일반) 종목수": cnts[1],
@@ -1911,11 +2250,13 @@ def build_blacklist_explorer_bundle(bl_data):
         for rs, cnts in sorted_reasons
     ]
     reason_summary_df = pd.DataFrame(reason_summary_rows)
+    lock_summary_df = build_filtered_lock_summary(df)
     reason_options = [(rs, cnts[0]) for rs, cnts in sorted_reasons]
 
     bundle = {
         "df": df,
         "reason_summary_df": reason_summary_df,
+        "lock_summary_df": lock_summary_df,
         "reason_options": reason_options,
         "stats": {
             "total_unique": total_unique,
@@ -1924,17 +2265,45 @@ def build_blacklist_explorer_bundle(bl_data):
             "only_100_cnt": only_100_cnt,
             "hold_cnt": hold_cnt,
             "stock_only_cnt": stock_only_cnt,
+            "manual_only_cnt": manual_only_cnt,
+            "auto_only_cnt": auto_only_cnt,
+            "both_lock_cnt": both_lock_cnt,
         },
     }
     ttl_cache_set(cache_key, bundle, max_entries=160)
     return bundle
 
 
+def build_filtered_lock_summary(filtered_df):
+    """필터링된 종목 집합 기준 수동락/복합락/자동락 집계표 생성"""
+    total_n = len(filtered_df)
+    cols = ["락 분류", "고유종목수", "50%(일반) 포함", "100%(집중) 포함", "비중(%)"]
+    if total_n == 0:
+        return pd.DataFrame(columns=cols)
+    order = [
+        ("manual_only", "🔒 수동락 (시스템제한 단독)"),
+        ("both_lock", "🔗 복합락 (수동+자동)"),
+        ("auto_only", "⚡ 자동락 (조건규정 단독)"),
+    ]
+    rows = []
+    for k, lbl in order:
+        sub = filtered_df[filtered_df["_lock_key"] == k]
+        cnt = len(sub)
+        rows.append({
+            "락 분류": lbl,
+            "고유종목수": cnt,
+            "50%(일반) 포함": int(sub["_in_50"].sum()) if cnt else 0,
+            "100%(집중) 포함": int(sub["_in_100"].sum()) if cnt else 0,
+            "비중(%)": round((cnt / total_n) * 100.0, 1) if total_n > 0 else 0.0,
+        })
+    return pd.DataFrame(rows)
+
+
 def build_filtered_reason_summary(filtered_df):
     """필터링된 종목 집합 기준 사유별 정확한 집계 요약표 생성"""
     total_n = len(filtered_df)
     if total_n == 0:
-        return pd.DataFrame(columns=["제한사유", "전체 고유종목수", "50%(일반) 종목수", "100%(집중) 종목수", "비중(%)"])
+        return pd.DataFrame(columns=["사유그룹", "제한사유", "전체 고유종목수", "50%(일반) 종목수", "100%(집중) 종목수", "비중(%)"])
     rc = {}
     for rset, r50_set, r100_set in zip(
         filtered_df["_reasons_set"], filtered_df["_r50_set"], filtered_df["_r100_set"]
@@ -1950,6 +2319,7 @@ def build_filtered_reason_summary(filtered_df):
     sorted_r = sorted(rc.items(), key=lambda kv: (-kv[1][0], kv[0]))
     return pd.DataFrame([
         {
+            "사유그룹": _classify_reason_group(rs),
             "제한사유": rs,
             "전체 고유종목수": cnts[0],
             "50%(일반) 종목수": cnts[1],
@@ -1960,28 +2330,44 @@ def build_filtered_reason_summary(filtered_df):
     ])
 
 
-def export_blacklist_excel_bytes(filtered_df, bl_data, filter_summary_text):
+def export_blacklist_excel_bytes(filtered_df, bl_data, filter_summary_text, include_quotes=False, quotes_fetched_at=""):
     """
-    필터링된 블랙리스트 종목표 + 사유별 집계요약을 서식 적용된 .xlsx 바이트로 생성
-    (openpyxl 미설치 시 UTF-8-SIG CSV로 자동 폴백)
+    필터링된 블랙리스트 종목표(네이버 실시간 시세 선택 포함) + 락분류/사유별 집계요약을
+    서식 적용된 .xlsx 바이트로 생성 (openpyxl 미설치 시 UTF-8-SIG CSV 폴백)
     """
-    export_cols = [
-        "종목코드", "종목명", "등재상품구분", "제한유형",
-        "제한사유수", "50%(일반) 사유", "100%(집중) 사유", "통합제한사유",
-    ]
+    quote_cols = ["시장구분", "현재가(원)", "등락률(%)", "시가총액(억원)", "거래량(주)", "거래대금(억원)"]
+    has_q = bool(include_quotes) and all(c in filtered_df.columns for c in quote_cols)
+
+    if has_q:
+        export_cols = [
+            "종목코드", "종목명", "시장구분", "현재가(원)", "등락률(%)", "시가총액(억원)", "거래량(주)", "거래대금(억원)",
+            "등재상품구분", "락구분", "제한유형", "제한사유수", "사유그룹",
+            "50%(일반) 사유", "100%(집중) 사유", "통합제한사유",
+        ]
+    else:
+        export_cols = [
+            "종목코드", "종목명", "등재상품구분", "락구분", "제한유형",
+            "제한사유수", "사유그룹", "50%(일반) 사유", "100%(집중) 사유", "통합제한사유",
+        ]
+
     clean_df = filtered_df[export_cols].copy() if not filtered_df.empty else pd.DataFrame(columns=export_cols)
-    summary_df = build_filtered_reason_summary(filtered_df) if not filtered_df.empty else pd.DataFrame(
-        columns=["제한사유", "전체 고유종목수", "50%(일반) 종목수", "100%(집중) 종목수", "비중(%)"]
+    lock_sum_df = build_filtered_lock_summary(filtered_df) if not filtered_df.empty else pd.DataFrame(
+        columns=["락 분류", "고유종목수", "50%(일반) 포함", "100%(집중) 포함", "비중(%)"]
+    )
+    reason_sum_df = build_filtered_reason_summary(filtered_df) if not filtered_df.empty else pd.DataFrame(
+        columns=["사유그룹", "제한사유", "전체 고유종목수", "50%(일반) 종목수", "100%(집중) 종목수", "비중(%)"]
     )
 
     sig_codes = ""
     if not clean_df.empty:
         sig_codes = f"{clean_df['종목코드'].iloc[0]}|{clean_df['종목코드'].iloc[-1]}|{len(clean_df)}"
     cache_key = (
-        "bl_xlsx_export_v40",
+        "bl_xlsx_export_v41",
         bl_data.get("filename", ""),
         bl_data.get("base_date", ""),
         filter_summary_text,
+        has_q,
+        quotes_fetched_at if has_q else "",
         sig_codes,
     )
     hit, cached = ttl_cache_get(cache_key, ttl_sec=600)
@@ -2012,9 +2398,10 @@ def export_blacklist_excel_bytes(filtered_df, bl_data, filter_summary_text):
 
         n_cols = len(export_cols)
         last_col_letter = get_column_letter(n_cols)
+        quote_tag = f" · 네이버 실시간시세 포함({quotes_fetched_at})" if has_q else ""
 
         ws.merge_cells(f"A1:{last_col_letter}1")
-        ws["A1"] = f"스탁론 블랙리스트 전체 조회 결과 ({bl_data.get('base_date', '-')} 기준 · {len(clean_df):,}종목)"
+        ws["A1"] = f"스탁론 블랙리스트 전체 조회 결과 ({bl_data.get('base_date', '-')} 기준 · {len(clean_df):,}종목{quote_tag})"
         ws["A1"].font = Font(name=font_name, size=13, bold=True, color="FFFFFF")
         ws["A1"].fill = PatternFill("solid", fgColor=navy_dark)
         ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
@@ -2037,51 +2424,105 @@ def export_blacklist_excel_bytes(filtered_df, bl_data, filter_summary_text):
             c.alignment = Alignment(horizontal="center", vertical="center")
             c.border = hdr_border
 
-        red_font = Font(name=font_name, size=9, bold=True, color="991B1B")
+        red_font = Font(name=font_name, size=9, bold=True, color="B91C1C")
+        blue_font = Font(name=font_name, size=9, bold=True, color="1D4ED8")
+        purple_font = Font(name=font_name, size=9, bold=True, color="6B21A8")
         base_font = Font(name=font_name, size=9, color="1F2328")
         bold_font = Font(name=font_name, size=9, bold=True, color="1F2328")
 
+        col_idx = {c: i + 1 for i, c in enumerate(export_cols)}
+
         for r_offset, row_vals in enumerate(clean_df.itertuples(index=False, name=None), start=4):
-            ws.append(list(row_vals))
-            ws.cell(r_offset, 1).number_format = "@"
-            ws.cell(r_offset, 1).alignment = Alignment(horizontal="center", vertical="center")
-            ws.cell(r_offset, 1).font = bold_font
-            ws.cell(r_offset, 2).font = bold_font
-            ws.cell(r_offset, 3).alignment = Alignment(horizontal="center", vertical="center")
-            ws.cell(r_offset, 4).alignment = Alignment(horizontal="center", vertical="center")
-            ws.cell(r_offset, 4).font = red_font if "보유불가" in str(row_vals[3]) else base_font
-            ws.cell(r_offset, 5).alignment = Alignment(horizontal="right", vertical="center")
-            ws.cell(r_offset, 5).number_format = "#,##0"
+            cleaned_row = [None if (isinstance(v, float) and np.isnan(v)) else v for v in row_vals]
+            ws.append(cleaned_row)
+
+            c_code = ws.cell(r_offset, col_idx["종목코드"])
+            c_code.number_format = "@"
+            c_code.alignment = Alignment(horizontal="center", vertical="center")
+            c_code.font = bold_font
+            ws.cell(r_offset, col_idx["종목명"]).font = bold_font
+
+            if has_q:
+                ws.cell(r_offset, col_idx["시장구분"]).alignment = Alignment(horizontal="center", vertical="center")
+                c_p = ws.cell(r_offset, col_idx["현재가(원)"])
+                c_p.number_format = "#,##0"
+                c_p.alignment = Alignment(horizontal="right", vertical="center")
+
+                c_r = ws.cell(r_offset, col_idx["등락률(%)"])
+                c_r.number_format = '+0.00"%";-0.00"%";0.00"%"'
+                c_r.alignment = Alignment(horizontal="right", vertical="center")
+                if isinstance(c_r.value, (int, float)):
+                    c_r.font = red_font if c_r.value > 0 else (blue_font if c_r.value < 0 else base_font)
+
+                c_mv = ws.cell(r_offset, col_idx["시가총액(억원)"])
+                c_mv.number_format = "#,##0.0"
+                c_mv.alignment = Alignment(horizontal="right", vertical="center")
+
+                c_v = ws.cell(r_offset, col_idx["거래량(주)"])
+                c_v.number_format = "#,##0"
+                c_v.alignment = Alignment(horizontal="right", vertical="center")
+
+                c_tv = ws.cell(r_offset, col_idx["거래대금(억원)"])
+                c_tv.number_format = "#,##0.0"
+                c_tv.alignment = Alignment(horizontal="right", vertical="center")
+
+            ws.cell(r_offset, col_idx["등재상품구분"]).alignment = Alignment(horizontal="center", vertical="center")
+
+            c_lk = ws.cell(r_offset, col_idx["락구분"])
+            c_lk.alignment = Alignment(horizontal="center", vertical="center")
+            lk_val = str(c_lk.value or "")
+            c_lk.font = purple_font if "수동락" in lk_val else (blue_font if "자동락" in lk_val else bold_font)
+
+            c_tp = ws.cell(r_offset, col_idx["제한유형"])
+            c_tp.alignment = Alignment(horizontal="center", vertical="center")
+            c_tp.font = red_font if "보유불가" in str(c_tp.value or "") else base_font
+
+            c_cnt = ws.cell(r_offset, col_idx["제한사유수"])
+            c_cnt.alignment = Alignment(horizontal="right", vertical="center")
+            c_cnt.number_format = "#,##0"
 
         ws.freeze_panes = "C4"
         ws.auto_filter.ref = f"A3:{last_col_letter}{max(3, len(clean_df) + 3)}"
-        col_widths = {1: 12, 2: 26, 3: 16, 4: 18, 5: 11, 6: 44, 7: 44, 8: 48}
-        for ci, w in col_widths.items():
-            ws.column_dimensions[get_column_letter(ci)].width = w
+        width_map = {
+            "종목코드": 11, "종목명": 24, "시장구분": 10,
+            "현재가(원)": 13, "등락률(%)": 11, "시가총액(억원)": 15,
+            "거래량(주)": 14, "거래대금(억원)": 14,
+            "등재상품구분": 15, "락구분": 24, "제한유형": 17,
+            "제한사유수": 10, "사유그룹": 26,
+            "50%(일반) 사유": 42, "100%(집중) 사유": 42, "통합제한사유": 46,
+        }
+        for cname, ci in col_idx.items():
+            ws.column_dimensions[get_column_letter(ci)].width = width_map.get(cname, 18)
 
-        # Sheet 2: 사유별 집계 요약
+        # Sheet 2: 락 분류별 & 사유별 집계 요약
         ws2 = wb.create_sheet("사유별_집계요약")
         ws2.views.sheetView[0].showGridLines = True
-        ws2.merge_cells("A1:E1")
-        ws2["A1"] = f"블랙리스트 사유별 종목 집계 ({bl_data.get('base_date', '-')} 기준 · 검색결과 {len(clean_df):,}종목)"
+        ws2.merge_cells("A1:F1")
+        ws2["A1"] = f"블랙리스트 락 분류 · 사유별 종목 집계 ({bl_data.get('base_date', '-')} 기준 · 검색결과 {len(clean_df):,}종목)"
         ws2["A1"].font = Font(name=font_name, size=12, bold=True, color="FFFFFF")
         ws2["A1"].fill = PatternFill("solid", fgColor=navy_dark)
         ws2["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
         ws2.row_dimensions[1].height = 26
 
-        s_headers = ["제한사유", "전체 고유종목수", "50%(일반) 종목수", "100%(집중) 종목수", "비중(%)"]
-        ws2.row_dimensions[3].height = 24
-        for ci, h_txt in enumerate(s_headers, start=1):
-            c = ws2.cell(3, ci, h_txt)
+        # Block A: 락 분류별 요약 (수동락 vs 복합락 vs 자동락)
+        ws2["A3"] = "1) 수동락 · 복합락 · 자동락 분류별 집계"
+        ws2["A3"].font = Font(name=font_name, size=10, bold=True, color=navy_dark)
+        ws2.row_dimensions[3].height = 20
+
+        l_headers = ["락 분류", "고유종목수", "50%(일반) 포함", "100%(집중) 포함", "비중(%)"]
+        ws2.row_dimensions[4].height = 23
+        for ci, h_txt in enumerate(l_headers, start=1):
+            c = ws2.cell(4, ci, h_txt)
             c.font = hdr_font
             c.fill = hdr_fill
             c.alignment = Alignment(horizontal="center", vertical="center")
             c.border = hdr_border
 
-        for idx_s, srow in enumerate(summary_df.itertuples(index=False, name=None), start=4):
-            ws2.row_dimensions[idx_s].height = 20
-            for ci, val in enumerate(srow, start=1):
-                cell = ws2.cell(idx_s, ci, val)
+        cur_r = 5
+        for lrow in lock_sum_df.itertuples(index=False, name=None):
+            ws2.row_dimensions[cur_r].height = 20
+            for ci, val in enumerate(lrow, start=1):
+                cell = ws2.cell(cur_r, ci, val)
                 cell.font = bold_font if ci == 1 else base_font
                 cell.border = grid_border
                 if ci == 1:
@@ -2092,8 +2533,41 @@ def export_blacklist_excel_bytes(filtered_df, bl_data, filter_summary_text):
                 else:
                     cell.alignment = Alignment(horizontal="right", vertical="center")
                     cell.number_format = "#,##0"
+            cur_r += 1
 
-        for ci, w in {1: 42, 2: 18, 3: 18, 4: 18, 5: 12}.items():
+        # Block B: 세부 제한사유별 집계
+        cur_r += 1
+        ws2.cell(cur_r, 1, "2) 세부 제한사유별 집계 (사유그룹 포함)").font = Font(name=font_name, size=10, bold=True, color=navy_dark)
+        ws2.row_dimensions[cur_r].height = 20
+        cur_r += 1
+
+        s_headers = ["사유그룹", "제한사유", "전체 고유종목수", "50%(일반) 종목수", "100%(집중) 종목수", "비중(%)"]
+        ws2.row_dimensions[cur_r].height = 23
+        for ci, h_txt in enumerate(s_headers, start=1):
+            c = ws2.cell(cur_r, ci, h_txt)
+            c.font = hdr_font
+            c.fill = hdr_fill
+            c.alignment = Alignment(horizontal="center", vertical="center")
+            c.border = hdr_border
+        cur_r += 1
+
+        for srow in reason_sum_df.itertuples(index=False, name=None):
+            ws2.row_dimensions[cur_r].height = 20
+            for ci, val in enumerate(srow, start=1):
+                cell = ws2.cell(cur_r, ci, val)
+                cell.font = bold_font if ci in (1, 2) else base_font
+                cell.border = grid_border
+                if ci in (1, 2):
+                    cell.alignment = Alignment(horizontal="left", vertical="center")
+                elif ci == 6:
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+                    cell.number_format = '0.0"%"'
+                else:
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+                    cell.number_format = "#,##0"
+            cur_r += 1
+
+        for ci, w in {1: 28, 2: 40, 3: 17, 4: 17, 5: 17, 6: 12}.items():
             ws2.column_dimensions[get_column_letter(ci)].width = w
 
         buf = io.BytesIO()
@@ -2111,8 +2585,9 @@ def export_blacklist_excel_bytes(filtered_df, bl_data, filter_summary_text):
     return result
 
 
-def _apply_bl_preset(prod_val, hold_val, reasons_val, kw_val=""):
+def _apply_bl_preset(prod_val, lock_val, hold_val, reasons_val, kw_val=""):
     st.session_state["bl_exp_prod"] = prod_val
+    st.session_state["bl_exp_lock"] = lock_val
     st.session_state["bl_exp_hold"] = hold_val
     st.session_state["bl_exp_reasons"] = list(reasons_val)
     st.session_state["bl_exp_kw"] = kw_val
@@ -2120,7 +2595,7 @@ def _apply_bl_preset(prod_val, hold_val, reasons_val, kw_val=""):
 
 
 def render_blacklist_explorer_tab(bl_data):
-    """'🚫 블랙리스트 전체 조회' 전용 탭 렌더링"""
+    """'🚫 블랙리스트 전체 조회' 전용 탭 렌더링 (수동락·자동락 분류 + 네이버 실시간 시세 병합 엑셀 내보내기)"""
     if not bl_data or not bl_data.get("loaded"):
         st.warning("현재 연동된 블랙리스트 엑셀 파일이 없습니다.")
         st.info(
@@ -2135,48 +2610,59 @@ def render_blacklist_explorer_tab(bl_data):
     reason_options = bundle["reason_options"]
 
     st.markdown(
-        f'<div class="sec-hdr">🚫 블랙리스트 전체 종목 조회 · 사유별 필터 · 엑셀 내보내기 '
+        f'<div class="sec-hdr">🚫 블랙리스트 전체 종목 조회 · 수동락/자동락 분류 · 네이버 실시간 시세 엑셀 내보내기 '
         f'(기준일: {html.escape(str(bl_data["base_date"]))} · {html.escape(str(bl_data["filename"]))})</div>',
         unsafe_allow_html=True,
     )
 
+    # 1) 반응형 상단 요약 KPI 카드 (수동락 / 복합락 / 자동락 구분 포함)
     bl_kpi_cards = [
         {
             "label": "전체 고유 등재 종목",
             "value": f"{stats['total_unique']:,}종목",
-            "sub": f"개별주식 약 {stats['stock_only_cnt']:,} / ETF·스팩 등 {stats['total_unique'] - stats['stock_only_cnt']:,}",
+            "sub": f"개별주식 {stats['stock_only_cnt']:,} / ETF·스팩 {stats['total_unique'] - stats['stock_only_cnt']:,}",
         },
         {
-            "label": "50% · 100% 공통 등재",
-            "value": f"{stats['both_cnt']:,}종목",
-            "sub": f"50% 총 {bl_data['count_50']:,} / 100% 총 {bl_data['count_100']:,}",
+            "label": "🔒 수동락 (시스템제한 단독)",
+            "value": f"{stats['manual_only_cnt']:,}종목",
+            "sub": "자동조건 없이 시스템제한만 등재",
+            "accent": "caution",
+        },
+        {
+            "label": "🔗 복합락 (수동+자동)",
+            "value": f"{stats['both_lock_cnt']:,}종목",
+            "sub": "시스템제한 + 조건규정 동시 해당",
             "accent": "reject",
         },
         {
-            "label": "상품군 전용 등재",
-            "value": f"50% {stats['only_50_cnt']:,} / 100% {stats['only_100_cnt']:,}",
-            "sub": "한쪽 상품군에만 등재된 종목",
-            "accent": "caution",
+            "label": "⚡ 자동락 (조건규정 단독)",
+            "value": f"{stats['auto_only_cnt']:,}종목",
+            "sub": "시가총액·합병·액면가 등 자동조건만",
+            "accent": "pass",
         },
         {
             "label": "⛔ 매수·보유불가 포함",
             "value": f"{stats['hold_cnt']:,}종목",
-            "sub": "보유 자체 제한 사유 포함 종목",
+            "sub": f"50% {bl_data['count_50']:,} / 100% {bl_data['count_100']:,}",
             "accent": "reject" if stats["hold_cnt"] > 0 else "",
         },
     ]
-    st.markdown(render_kpi_cards_html(bl_kpi_cards, grid_class="kpi-grid-krx"), unsafe_allow_html=True)
+    st.markdown(render_kpi_cards_html(bl_kpi_cards, grid_class="kpi-grid-basic"), unsafe_allow_html=True)
 
+    # 2) 필터 상태 초기화 및 원클릭 프리셋 (2행×4열)
     label_to_reason = {f"{rs} ({cnt:,}종목)": rs for rs, cnt in reason_options}
     reason_to_label = {rs: lbl for lbl, rs in label_to_reason.items()}
     all_reason_labels = list(label_to_reason.keys())
 
     st.session_state.setdefault("bl_exp_prod", "전체 (50%+100%)")
+    st.session_state.setdefault("bl_exp_lock", "전체 (수동락+자동락)")
     st.session_state.setdefault("bl_exp_hold", "전체")
     st.session_state.setdefault("bl_exp_reasons", [])
     st.session_state.setdefault("bl_exp_logic", "OR (하나라도 포함)")
     st.session_state.setdefault("bl_exp_kw", "")
     st.session_state.setdefault("bl_exp_only_stock", False)
+    st.session_state.setdefault("bl_live_quotes_pack", None)
+    st.session_state.setdefault("bl_exp_include_quotes", False)
 
     valid_sel = [x for x in st.session_state.get("bl_exp_reasons", []) if x in label_to_reason]
     if valid_sel != st.session_state.get("bl_exp_reasons", []):
@@ -2189,34 +2675,45 @@ def render_blacklist_explorer_tab(bl_data):
                 out_l.append(reason_to_label[rs])
         return out_l
 
-    st.caption("⚡ **자주 쓰는 사유 빠른 필터 (원클릭 적용):**")
-    p_cols = st.columns(6)
-    p_cols[0].button(
+    st.caption("⚡ **자주 쓰는 분류·사유 빠른 필터 (원클릭 적용):**")
+    pr1 = st.columns(4)
+    pr1[0].button(
         "🔄 전체 초기화", key="bl_pre_reset", use_container_width=True,
-        on_click=_apply_bl_preset, args=("전체 (50%+100%)", "전체", [], ""),
+        on_click=_apply_bl_preset, args=("전체 (50%+100%)", "전체 (수동락+자동락)", "전체", [], ""),
     )
-    p_cols[1].button(
-        "🚨 관리종목", key="bl_pre_mgmt", use_container_width=True,
-        on_click=_apply_bl_preset, args=("전체 (50%+100%)", "전체", _find_labels(["관리종목"]), ""),
+    pr1[1].button(
+        f"🔒 수동락 단독 ({stats['manual_only_cnt']:,})", key="bl_pre_manual", use_container_width=True,
+        on_click=_apply_bl_preset, args=("전체 (50%+100%)", "🔒 수동락 단독 (시스템제한만)", "전체", [], ""),
     )
-    p_cols[2].button(
-        "📉 시가총액미달", key="bl_pre_mcap", use_container_width=True,
-        on_click=_apply_bl_preset, args=("전체 (50%+100%)", "전체", _find_labels(["시가총액미달"]), ""),
+    pr1[2].button(
+        f"🔗 복합락 ({stats['both_lock_cnt']:,})", key="bl_pre_bothlock", use_container_width=True,
+        on_click=_apply_bl_preset, args=("전체 (50%+100%)", "🔗 복합락 (수동+자동 모두)", "전체", [], ""),
     )
-    p_cols[3].button(
-        "⛔ 매수·보유불가", key="bl_pre_hold", use_container_width=True,
-        on_click=_apply_bl_preset, args=("전체 (50%+100%)", "⛔ 매수·보유불가 포함만", [], ""),
-    )
-    p_cols[4].button(
-        "⚠️ 환기·경고·위험", key="bl_pre_warn", use_container_width=True,
-        on_click=_apply_bl_preset, args=("전체 (50%+100%)", "전체", _find_labels(["투자환기", "투자경고", "투자위험", "단기과열"]), ""),
-    )
-    p_cols[5].button(
-        "📊 3년연속적자", key="bl_pre_loss", use_container_width=True,
-        on_click=_apply_bl_preset, args=("전체 (50%+100%)", "전체", _find_labels(["3년연속"]), ""),
+    pr1[3].button(
+        f"⚡ 자동락 단독 ({stats['auto_only_cnt']:,})", key="bl_pre_auto", use_container_width=True,
+        on_click=_apply_bl_preset, args=("전체 (50%+100%)", "⚡ 자동락 단독 (조건규정만)", "전체", [], ""),
     )
 
-    f_r1_c1, f_r1_c2, f_r1_c3 = st.columns([1.4, 1.3, 1.8])
+    pr2 = st.columns(4)
+    pr2[0].button(
+        "🚨 관리종목", key="bl_pre_mgmt", use_container_width=True,
+        on_click=_apply_bl_preset, args=("전체 (50%+100%)", "전체 (수동락+자동락)", "전체", _find_labels(["관리종목"]), ""),
+    )
+    pr2[1].button(
+        "📉 시가총액미달", key="bl_pre_mcap", use_container_width=True,
+        on_click=_apply_bl_preset, args=("전체 (50%+100%)", "전체 (수동락+자동락)", "전체", _find_labels(["시가총액미달"]), ""),
+    )
+    pr2[2].button(
+        "⛔ 매수·보유불가", key="bl_pre_hold", use_container_width=True,
+        on_click=_apply_bl_preset, args=("전체 (50%+100%)", "전체 (수동락+자동락)", "⛔ 매수·보유불가 포함만", [], ""),
+    )
+    pr2[3].button(
+        "⚠️ 환기·경고·위험", key="bl_pre_warn", use_container_width=True,
+        on_click=_apply_bl_preset, args=("전체 (50%+100%)", "전체 (수동락+자동락)", "전체", _find_labels(["투자환기", "투자경고", "투자위험", "단기과열"]), ""),
+    )
+
+    # 3) 상세 다중 필터 영역
+    f_r1_c1, f_r1_c2, f_r1_c3, f_r1_c4 = st.columns([1.2, 1.35, 1.15, 1.4])
     prod_filter = f_r1_c1.selectbox(
         "상품군 구분",
         [
@@ -2229,15 +2726,27 @@ def render_blacklist_explorer_tab(bl_data):
         ],
         key="bl_exp_prod",
     )
-    hold_filter = f_r1_c2.selectbox(
+    lock_filter = f_r1_c2.selectbox(
+        "락 분류 (수동락 vs 자동락)",
+        [
+            "전체 (수동락+자동락)",
+            "🔒 수동락 단독 (시스템제한만)",
+            "⚡ 자동락 단독 (조건규정만)",
+            "🔗 복합락 (수동+자동 모두)",
+            "🔒 수동락 포함 (단독+복합)",
+            "⚡ 자동락 포함 (단독+복합)",
+        ],
+        key="bl_exp_lock",
+    )
+    hold_filter = f_r1_c3.selectbox(
         "제한 유형",
         ["전체", "⛔ 매수·보유불가 포함만", "🚫 매수불가만 (보유불가 제외)"],
         key="bl_exp_hold",
     )
-    kw_filter = f_r1_c3.text_input(
-        "종목명 · 종목코드 · 사유 키워드 검색",
+    kw_filter = f_r1_c4.text_input(
+        "종목명 · 코드 · 사유 검색",
         key="bl_exp_kw",
-        placeholder="예: 오스코텍, 000040, 바이오, 감자, 합병",
+        placeholder="예: 오스코텍, 000040, 바이오, 합병",
     )
 
     f_r2_c1, f_r2_c2, f_r2_c3 = st.columns([2.6, 1.1, 1.1])
@@ -2258,6 +2767,7 @@ def render_blacklist_explorer_tab(bl_data):
         key="bl_exp_only_stock",
     )
 
+    # 4) 고속 필터링 적용
     mask = pd.Series(True, index=full_df.index)
 
     if prod_filter == "50% 일반상품 등재":
@@ -2270,6 +2780,17 @@ def render_blacklist_explorer_tab(bl_data):
         mask &= (full_df["_in_50"] & (~full_df["_in_100"]))
     elif prod_filter == "100%(집중) 전용":
         mask &= ((~full_df["_in_50"]) & full_df["_in_100"])
+
+    if lock_filter == "🔒 수동락 단독 (시스템제한만)":
+        mask &= (full_df["_lock_key"] == "manual_only")
+    elif lock_filter == "⚡ 자동락 단독 (조건규정만)":
+        mask &= (full_df["_lock_key"] == "auto_only")
+    elif lock_filter == "🔗 복합락 (수동+자동 모두)":
+        mask &= (full_df["_lock_key"] == "both_lock")
+    elif lock_filter == "🔒 수동락 포함 (단독+복합)":
+        mask &= full_df["_has_manual"]
+    elif lock_filter == "⚡ 자동락 포함 (단독+복합)":
+        mask &= full_df["_has_auto"]
 
     if hold_filter == "⛔ 매수·보유불가 포함만":
         mask &= full_df["_hold_blocked"]
@@ -2295,7 +2816,48 @@ def render_blacklist_explorer_tab(bl_data):
 
     filtered_df = full_df.loc[mask].reset_index(drop=True)
 
+    # 5) 네이버 실시간 시세(현재가·등락률·시가총액·거래량·거래대금) 일괄 병합 컨트롤
+    q_pack = st.session_state.get("bl_live_quotes_pack")
+    q_c1, q_c2, q_c3 = st.columns([1.8, 1.2, 2.0])
+    btn_lbl = "🔄 네이버 실시간 시세 새로고침" if q_pack else "📡 네이버 실시간 시세 붙이기 (현재가·시총·거래대금)"
+    if q_c1.button(btn_lbl, key="bl_fetch_live_quotes_btn", use_container_width=True):
+        with st.spinner("📡 네이버증권 전종목(코스피·코스닥·ETF·ETN) 실시간 시세를 일괄 불러오는 중입니다..."):
+            t_q0 = time.perf_counter()
+            q_pack = fetch_naver_live_quotes_for_blacklist(
+                full_df["종목코드"].tolist(),
+                force_refresh=(st.session_state.get("bl_live_quotes_pack") is not None),
+            )
+            q_pack["elapsed"] = round(time.perf_counter() - t_q0, 2)
+            st.session_state["bl_live_quotes_pack"] = q_pack
+            st.session_state["bl_exp_include_quotes"] = True
+            st.rerun()
+
+    include_quotes = q_c2.checkbox(
+        "표·엑셀에 시세 포함",
+        key="bl_exp_include_quotes",
+        disabled=(q_pack is None),
+        help="네이버 실시간 시세를 불러온 뒤 체크하면 화면 표와 엑셀 다운로드 파일에 현재가·등락률·시가총액·거래대금이 함께 포함됩니다.",
+    )
+
+    quotes_attached = False
+    quotes_fetched_at = ""
+    if include_quotes and q_pack and q_pack.get("quotes") and not filtered_df.empty:
+        filtered_df, matched_q_cnt = attach_live_quotes_to_df(filtered_df, q_pack["quotes"])
+        quotes_attached = True
+        quotes_fetched_at = q_pack.get("fetched_at", "")
+        q_c3.caption(
+            f"✅ 시세 매칭: **{matched_q_cnt:,} / {len(filtered_df):,}종목** "
+            f"(기준 {quotes_fetched_at} · {q_pack.get('elapsed', 0):.1f}s)"
+        )
+    elif q_pack:
+        q_c3.caption(f"ℹ️ 시세 캐시 준비됨 (기준 {q_pack.get('fetched_at', '-')}) — '표·엑셀에 시세 포함' 체크 시 반영")
+    else:
+        q_c3.caption("💡 버튼을 누르면 코스피·코스닥·ETF·ETN 현재가·시가총액을 2~3초 만에 일괄 병합해 엑셀에 포함합니다.")
+
+    # 적용 필터 요약 문구
     filter_desc_parts = [f"상품:{prod_filter}"]
+    if lock_filter != "전체 (수동락+자동락)":
+        filter_desc_parts.append(f"락분류:{lock_filter}")
     if hold_filter != "전체":
         filter_desc_parts.append(f"유형:{hold_filter}")
     if selected_reasons:
@@ -2305,9 +2867,12 @@ def render_blacklist_explorer_tab(bl_data):
         filter_desc_parts.append(f"검색어:{kw_clean}")
     if only_individual_stocks:
         filter_desc_parts.append("개별주식만")
+    if quotes_attached:
+        filter_desc_parts.append("실시간시세포함")
     filter_summary_text = " | ".join(filter_desc_parts)
 
-    res_c1, res_c2, res_c3 = st.columns([2.6, 1.2, 1.0])
+    # 6) 검색 결과 요약 바 + 엑셀(.xlsx) / CSV 내보내기 버튼
+    res_c1, res_c2, res_c3 = st.columns([2.5, 1.3, 1.0])
     res_c1.markdown(
         f"**🔎 검색 결과: `{len(filtered_df):,}종목`** / 전체 `{stats['total_unique']:,}종목`  "
         f"<span style='font-size:0.82rem; opacity:0.78;'>({html.escape(filter_summary_text)})</span>",
@@ -2315,59 +2880,82 @@ def render_blacklist_explorer_tab(bl_data):
     )
 
     date_slug = re.sub(r"[^0-9]", "", str(bl_data.get("base_date", ""))) or datetime.datetime.now().strftime("%Y%m%d")
-    xlsx_bytes, exp_ext, exp_mime = export_blacklist_excel_bytes(filtered_df, bl_data, filter_summary_text)
+    q_slug = "_시세포함" if quotes_attached else ""
+    xlsx_bytes, exp_ext, exp_mime = export_blacklist_excel_bytes(
+        filtered_df, bl_data, filter_summary_text,
+        include_quotes=quotes_attached, quotes_fetched_at=quotes_fetched_at,
+    )
     res_c2.download_button(
         label=f"📥 엑셀(.{exp_ext}) 내보내기 ({len(filtered_df):,}건)",
         data=xlsx_bytes,
-        file_name=f"블랙리스트_조회결과_{date_slug}_{len(filtered_df)}종목.{exp_ext}",
+        file_name=f"블랙리스트_조회결과_{date_slug}_{len(filtered_df)}종목{q_slug}.{exp_ext}",
         mime=exp_mime,
         type="primary",
         use_container_width=True,
         disabled=filtered_df.empty,
         key="bl_download_xlsx_btn",
     )
-    display_cols = [
-        "종목코드", "종목명", "등재상품구분", "제한유형",
-        "제한사유수", "50%(일반) 사유", "100%(집중) 사유", "통합제한사유",
-    ]
+
+    if quotes_attached:
+        display_cols = [
+            "종목코드", "종목명", "시장구분", "현재가(원)", "등락률(%)", "시가총액(억원)", "거래량(주)", "거래대금(억원)",
+            "등재상품구분", "락구분", "제한유형", "제한사유수", "사유그룹",
+            "50%(일반) 사유", "100%(집중) 사유", "통합제한사유",
+        ]
+    else:
+        display_cols = [
+            "종목코드", "종목명", "등재상품구분", "락구분", "제한유형",
+            "제한사유수", "사유그룹", "50%(일반) 사유", "100%(집중) 사유", "통합제한사유",
+        ]
+
     csv_bytes = filtered_df[display_cols].to_csv(index=False).encode("utf-8-sig") if not filtered_df.empty else b""
     res_c3.download_button(
         label="📄 CSV 내보내기",
         data=csv_bytes,
-        file_name=f"블랙리스트_조회결과_{date_slug}_{len(filtered_df)}종목.csv",
+        file_name=f"블랙리스트_조회결과_{date_slug}_{len(filtered_df)}종목{q_slug}.csv",
         mime="text/csv",
         use_container_width=True,
         disabled=filtered_df.empty,
         key="bl_download_csv_btn",
     )
 
+    # 7) 결과 종목표 탭 & 수동락/자동락·사유별 집계 현황 탭
     bl_sub1, bl_sub2 = st.tabs([
         f"📋 검색 결과 종목표 ({len(filtered_df):,}종목)",
-        f"📊 사유별 집계 현황 ({len(reason_options)}개 사유)",
+        f"📊 수동락/자동락 · 사유별 집계 현황 ({len(reason_options)}개 사유)",
     ])
 
     with bl_sub1:
         if not filtered_df.empty:
+            col_cfg = {
+                "종목코드": st.column_config.TextColumn("종목코드", width="small"),
+                "종목명": st.column_config.TextColumn("종목명", width="medium"),
+                "시장구분": st.column_config.TextColumn("시장", width="small"),
+                "현재가(원)": st.column_config.NumberColumn("현재가(원)", format="%d원", width="small"),
+                "등락률(%)": st.column_config.NumberColumn("등락률", format="%.2f%%", width="small"),
+                "시가총액(억원)": st.column_config.NumberColumn("시총(억)", format="%.1f억", width="small"),
+                "거래량(주)": st.column_config.NumberColumn("거래량", format="%d주", width="small"),
+                "거래대금(억원)": st.column_config.NumberColumn("거래대금", format="%.1f억", width="small"),
+                "등재상품구분": st.column_config.TextColumn("등재상품구분", width="small"),
+                "락구분": st.column_config.TextColumn("락구분 (수동/자동)", width="medium"),
+                "제한유형": st.column_config.TextColumn("제한유형", width="small"),
+                "제한사유수": st.column_config.NumberColumn("사유수", format="%d건", width="small"),
+                "사유그룹": st.column_config.TextColumn("사유그룹", width="medium"),
+                "50%(일반) 사유": st.column_config.TextColumn("50%(일반) 사유", width="large"),
+                "100%(집중) 사유": st.column_config.TextColumn("100%(집중) 사유", width="large"),
+                "통합제한사유": st.column_config.TextColumn("통합제한사유", width="large"),
+            }
             st.dataframe(
                 filtered_df[display_cols],
                 use_container_width=True,
                 hide_index=True,
                 height=500,
-                column_config={
-                    "종목코드": st.column_config.TextColumn("종목코드", width="small"),
-                    "종목명": st.column_config.TextColumn("종목명", width="medium"),
-                    "등재상품구분": st.column_config.TextColumn("등재상품구분", width="small"),
-                    "제한유형": st.column_config.TextColumn("제한유형", width="small"),
-                    "제한사유수": st.column_config.NumberColumn("사유수", format="%d건", width="small"),
-                    "50%(일반) 사유": st.column_config.TextColumn("50%(일반) 사유", width="large"),
-                    "100%(집중) 사유": st.column_config.TextColumn("100%(집중) 사유", width="large"),
-                    "통합제한사유": st.column_config.TextColumn("통합제한사유", width="large"),
-                },
+                column_config={k: v for k, v in col_cfg.items() if k in display_cols},
             )
 
             st.markdown("**🔍 검색 결과 종목 → 실시간 RMS 심사로 바로 불러오기**")
             jump_df = filtered_df.head(300)
-            jump_labels = [f"{r.종목명} ({r.종목코드}) — {r.등재상품구분}" for r in jump_df.itertuples(index=False)]
+            jump_labels = [f"{r.종목명} ({r.종목코드}) — {r.락구분} · {r.등재상품구분}" for r in jump_df.itertuples(index=False)]
             jc1, jc2 = st.columns([3.5, 1.3])
             chosen_jump = jc1.selectbox(
                 "심사할 종목 선택 (최대 상위 300건 표시 — 검색어로 좁혀서 선택 가능)",
@@ -2406,15 +2994,35 @@ def render_blacklist_explorer_tab(bl_data):
             horizontal=True,
             key="bl_agg_scope_radio",
         )
-        sum_df = build_filtered_reason_summary(filtered_df) if agg_mode.startswith("현재 필터") else bundle["reason_summary_df"]
+        is_cur_scope = agg_mode.startswith("현재 필터")
+        lock_sum_df = build_filtered_lock_summary(filtered_df) if is_cur_scope else bundle["lock_summary_df"]
+        sum_df = build_filtered_reason_summary(filtered_df) if is_cur_scope else bundle["reason_summary_df"]
+
+        if not lock_sum_df.empty:
+            st.markdown("**1) 수동락 · 복합락 · 자동락 분류별 집계**")
+            st.dataframe(
+                lock_sum_df,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "락 분류": st.column_config.TextColumn("락 분류", width="medium"),
+                    "고유종목수": st.column_config.NumberColumn("고유종목수", format="%d종목"),
+                    "50%(일반) 포함": st.column_config.NumberColumn("50%(일반)", format="%d종목"),
+                    "100%(집중) 포함": st.column_config.NumberColumn("100%(집중)", format="%d종목"),
+                    "비중(%)": st.column_config.NumberColumn("비중(%)", format="%.1f%%"),
+                },
+            )
+
         if not sum_df.empty:
-            sc1, sc2 = st.columns([1.25, 1.0])
+            st.markdown("**2) 세부 제한사유별 집계 (사유그룹 포함)**")
+            sc1, sc2 = st.columns([1.3, 1.0])
             with sc1:
                 st.dataframe(
                     sum_df,
                     use_container_width=True,
                     hide_index=True,
                     column_config={
+                        "사유그룹": st.column_config.TextColumn("사유그룹", width="medium"),
                         "제한사유": st.column_config.TextColumn("제한사유", width="large"),
                         "전체 고유종목수": st.column_config.NumberColumn("전체 고유종목수", format="%d종목"),
                         "50%(일반) 종목수": st.column_config.NumberColumn("50%(일반)", format="%d종목"),
@@ -4990,7 +5598,8 @@ def evaluate_integrated_rms(naver, dart, params, news_data=None, krx_cls=None, b
     if bl_info and bl_info.get("loaded"):
         s50 = ("등재(" + ", ".join(bl_info["reasons_50"]) + ")") if bl_info["in_50"] else "미등재"
         s100 = ("등재(" + ", ".join(bl_info["reasons_100"]) + ")") if bl_info["in_100"] else "미등재"
-        bl_summary_line = f"{bl_info['base_date']} 기준 | 50%(일반): {s50} / 100%(집중): {s100}"
+        lk_tag = f" [{bl_info['lock_label']}]" if bl_info.get("lock_key") not in (None, "none") else ""
+        bl_summary_line = f"{bl_info['base_date']} 기준{lk_tag} | 50%(일반): {s50} / 100%(집중): {s100}"
         is_100_sel = ("100%" in str(params.get("product_type", "")))
         if is_100_sel and bl_info["in_100"]:
             extra_warnings.insert(0, f"🚫 블랙리스트 등재({bl_info['base_date']} · 100% 집중상품): " + ", ".join(bl_info["reasons_100"]))
