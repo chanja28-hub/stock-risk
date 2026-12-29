@@ -776,7 +776,11 @@ def get_secret_or_env(key, default=""):
     return os.environ.get(key, default)
 
 
-DEFAULT_DART_KEY = str(get_secret_or_env("DART_API_KEY", "7425bf30e1b98876dd10756d330f90b183973553"))
+# 보안: Open DART 인증키는 코드에 하드코딩하지 않고 환경변수/Secrets에서만 읽는다.
+#   - Cloudtype 환경변수: DART_API_KEY (또는 OPENDART_API_KEY) — 키가 없으면 사이드바 입력칸이 빈 값으로 시작한다.
+DEFAULT_DART_KEY = str(
+    get_secret_or_env("DART_API_KEY", "") or get_secret_or_env("OPENDART_API_KEY", "")
+).strip()
 APP_ACCESS_PASSWORD = str(get_secret_or_env("APP_PASSWORD", "")).strip()
 DEFAULT_BLACKLIST_SHEET_URL = str(
     get_secret_or_env(
@@ -784,8 +788,8 @@ DEFAULT_BLACKLIST_SHEET_URL = str(
         "https://docs.google.com/spreadsheets/d/1yQpHGM6F-PwA8kEXgujuZsGzLBwpuXDcHmpga_lkSz8/edit?usp=sharing",
     )
 ).strip()
-DEFAULT_BLACKLIST_SHEET_NAME = str(get_secret_or_env("BLACKLIST_SHEET_NAME", "블랙리스트_검색")).strip()
-DEFAULT_RIGHTS_SHEET_NAME = str(get_secret_or_env("RIGHTS_SHEET_NAME", "권리락설정")).strip()
+DEFAULT_BLACKLIST_SHEET_NAME = str(get_secret_or_env("BLACKLIST_SHEET_NAME", "")).strip() or "블랙리스트_검색"
+DEFAULT_RIGHTS_SHEET_NAME = str(get_secret_or_env("RIGHTS_SHEET_NAME", "")).strip() or "권리락설정"
 
 # [2025.01 상장폐지 제도 개선방안] 2026~2029 연도별 시가총액·매출액 강화 기준 (단위: 억원)
 DELISTING_SCHEDULE = {
@@ -2582,7 +2586,12 @@ def load_active_blacklist(
     if not force_refresh:
         hit, cached = ttl_cache_get(cache_key, ttl_sec=600)
         if hit:
-            return cached
+            if cached.get("loaded"):
+                return cached
+            # 실패(미인증 등) 결과는 60초만 캐시해 매 리런(탭 이동·위젯 조작)마다 구글을 다시 치지 않는다.
+            hit_short, cached_short = ttl_cache_get(cache_key, ttl_sec=60)
+            if hit_short:
+                return cached_short
 
     parsed = _fetch_blacklist_from_google_sheet_raw(
         url_use,
@@ -2591,7 +2600,7 @@ def load_active_blacklist(
         sa_json_override=sa_ov,
         force_refresh=force_refresh,
     )
-    if parsed.get("loaded"):
+    if parsed.get("loaded") or parsed.get("error_kind"):
         ttl_cache_set(cache_key, parsed, max_entries=160)
     return parsed
 
@@ -3775,13 +3784,13 @@ def render_blacklist_explorer_tab(
         st.error(bl_data.get("error") or "구글 스프레드시트에서 블랙리스트를 불러오지 못했습니다.")
         _render_gsheet_error_diag_ui(bl_data, key_prefix="tab2_bl")
         if bl_data.get("auth_email"):
-            st.markdown("**👉 비공개 구글 시트 `[공유]` → **`뷰어`**로 추가할 서비스계정 이메일:**")
+            st.markdown("**👉 비공개 구글 시트 [공유] → '뷰어'로 추가할 서비스계정 이메일:**")
             st.code(bl_data["auth_email"], language=None)
         st.info(
             "**🔒 [방법 A] 비공개 구글 시트 연동 체크리스트 (외부 공개 불필요):**\n"
-            "1. 구글 시트 일반 액세스는 **`제한됨`** 그대로 두고, 우측 상단 **`공유`**에 Google 서비스계정 이메일을 **`뷰어`**로 추가하세요.\n"
-            "2. Cloudtype 환경변수 **`GOOGLE_SERVICE_ACCOUNT_B64`**(권장) 또는 왼쪽 사이드바 **`⚙️ 비공개 구글 시트 인증 설정 (방법 A)`**에 키를 등록하세요.\n"
-            "3. Google Cloud 콘솔에서 **`Google Sheets API`**가 사용(ENABLE) 상태인지 확인한 뒤 아래 업데이트 버튼을 누르세요."
+            "1. 구글 시트 일반 액세스는 '제한됨' 그대로 두고, 우측 상단 [공유]에서 Google 서비스계정 이메일을 '뷰어'로 추가하세요.\n"
+            "2. Cloudtype 환경변수 `GOOGLE_SERVICE_ACCOUNT_B64`(권장) 또는 왼쪽 사이드바 [⚙️ 비공개 구글 시트 인증 설정 (방법 A)]에 키를 등록하세요.\n"
+            "3. Google Cloud 콘솔에서 `Google Sheets API`가 사용(ENABLE) 상태인지 확인한 뒤 아래 업데이트 버튼을 누르세요."
         )
         if st.button("🔄 구글 시트에서 지금 업데이트", type="primary", key="bl_tab_retry_gsheet_btn"):
             with st.spinner("☁️ 비공개 구글 스프레드시트(블랙리스트_검색 + 권리락설정) 동기화 중..."):
@@ -4217,7 +4226,7 @@ def render_blacklist_explorer_tab(
             if st.session_state.get("bl_jump_notice"):
                 st.success(
                     f"✅ **[{st.session_state['bl_jump_notice']}]** 조회가 준비되었습니다. "
-                    f"상단의 **`🛡️ 종목별 실시간 RMS 심사`** 탭을 클릭하면 바로 상세 심사 결과를 확인할 수 있습니다."
+                    f"상단의 **🛡️ 종목별 실시간 RMS 심사** 탭을 클릭하면 바로 상세 심사 결과를 확인할 수 있습니다."
                 )
         else:
             st.info("선택한 조건에 해당하는 블랙리스트 종목이 없습니다. 필터를 완화하거나 '🔄 전체 초기화'를 눌러보세요.")
@@ -4485,11 +4494,11 @@ def render_rights_lock_tab(
         st.error(bl_data.get("error") or "구글 스프레드시트에서 권리락설정 데이터를 불러오지 못했습니다.")
         _render_gsheet_error_diag_ui(bl_data, key_prefix="tab3_rt")
         if bl_data.get("auth_email"):
-            st.markdown("**👉 비공개 구글 시트 `[공유]` → **`뷰어`**로 추가할 서비스계정 이메일:**")
+            st.markdown("**👉 비공개 구글 시트 [공유] → '뷰어'로 추가할 서비스계정 이메일:**")
             st.code(bl_data["auth_email"], language=None)
         st.info(
-            "왼쪽 사이드바 **`⚙️ 비공개 구글 시트 인증 설정 (방법 A)`**에서 Google 서비스계정 키를 설정한 뒤 "
-            "**`🔄 구글 시트에서 지금 업데이트`**를 누르시면 `블랙리스트_검색`과 `권리락설정` 2개 시트가 함께 로드됩니다."
+            "왼쪽 사이드바 [⚙️ 비공개 구글 시트 인증 설정 (방법 A)]에서 Google 서비스계정 키를 설정한 뒤 "
+            "[🔄 구글 시트에서 지금 업데이트]를 누르시면 `블랙리스트_검색`과 `권리락설정` 2개 시트가 함께 로드됩니다."
         )
         return
 
@@ -4731,7 +4740,7 @@ def render_rights_lock_tab(
         if st.session_state.get("rt_jump_notice"):
             st.success(
                 f"✅ **[{st.session_state['rt_jump_notice']}]** 조회가 준비되었습니다. "
-                f"상단의 **`🛡️ 종목별 실시간 RMS 심사`** 탭을 클릭하면 바로 상세 심사 결과를 확인할 수 있습니다."
+                f"상단의 **🛡️ 종목별 실시간 RMS 심사** 탭을 클릭하면 바로 상세 심사 결과를 확인할 수 있습니다."
             )
     else:
         st.info("선택한 조건에 해당하는 권리락설정 내역이 없습니다.")
@@ -5045,16 +5054,26 @@ def _fetch_naver_all_raw(code):
                 else:
                     info["등락률_pct"] = round(ratio_p, 2)
 
-            for k_flag, label in [
-                ("tradeStopType", "거래정지"),
-                ("managementFlag", "관리종목"),
-                ("investmentAttentionFlag", "투자주의환기"),
-            ]:
+            # 상태 배지: 정상값(예: tradeStopType code='1' / name='TRADING' = '운영.Trading')을
+            #  경보 배지로 잘못 표시하지 않도록 정상 코드/명칭을 반드시 제외한다.
+            flag_specs = [
+                ("tradeStopType", "거래정지", ("", "0", "1", "NONE", "NORMAL"), ("TRADING", "NORMAL", "NONE")),
+                ("managementFlag", "관리종목", ("", "0", "N", "NONE", "NORMAL"), ("NORMAL", "NONE")),
+                ("investmentAttentionFlag", "투자주의환기", ("", "0", "N", "NONE", "NORMAL"), ("NORMAL", "NONE")),
+            ]
+            for k_flag, label, normal_codes, normal_names in flag_specs:
                 val = bd.get(k_flag)
-                if isinstance(val, dict) and val.get("code") not in (None, "", "0", "NONE", "NORMAL"):
-                    info["네이버상태배지"].append(val.get("text") or label)
-                elif val in (True, "Y", "1"):
-                    info["네이버상태배지"].append(label)
+                if isinstance(val, dict):
+                    v_code = str(val.get("code") or "").strip().upper()
+                    v_name = str(val.get("name") or "").strip().upper()
+                    if v_code in normal_codes or v_name in normal_names:
+                        continue
+                    txt_badge = str(val.get("text") or "").strip() or label
+                    if txt_badge and txt_badge not in info["네이버상태배지"]:
+                        info["네이버상태배지"].append(txt_badge)
+                elif val is True or (isinstance(val, str) and val.strip().upper() in ("Y", "TRUE")):
+                    if label not in info["네이버상태배지"]:
+                        info["네이버상태배지"].append(label)
         except Exception:
             pass
 
@@ -5096,6 +5115,7 @@ def _fetch_naver_all_raw(code):
             pass
 
     ri = resps.get("integration")
+    ind_group_code = ""
     if ri is not None:
         try:
             idata = ri.json()
@@ -5108,6 +5128,7 @@ def _fetch_naver_all_raw(code):
                     info["업종"] = str(sec).strip()
             if info["업종"] == "-" and idata.get("sectorName"):
                 info["업종"] = str(idata.get("sectorName")).strip()
+            ind_group_code = str(idata.get("industryCode") or "").strip()
 
             for item in idata.get("totalInfos", []):
                 ck = str(item.get("code", "")).strip()
@@ -5140,6 +5161,23 @@ def _fetch_naver_all_raw(code):
                     info["PBR"] = parse_number(v)
                 elif ck == "accumulatedTradingValue" or k == "거래대금":
                     info["전일거래대금_억원"] = round(parse_number(v) / 100.0, 1) if "백만" in v else parse_korean_amount_eok(v)
+        except Exception:
+            pass
+
+    # 업종명: 네이버 integration 응답에는 industryCode만 있으므로 업종 그룹 API에서 명칭 조회
+    #  (기존 finance.naver.com/item/main.naver HTML 셀렉터는 2026년 사이트 개편으로 폐지됨)
+    if info["업종"] == "-" and ind_group_code:
+        try:
+            r_ind = _get(
+                f"https://m.stock.naver.com/api/stocks/industry/{urllib.parse.quote(ind_group_code)}?pageSize=1",
+                API_HEADERS,
+                timeout=(1.5, 2.5),
+            )
+            if r_ind is not None:
+                g_info = (r_ind.json() or {}).get("groupInfo") or {}
+                ind_name = str(g_info.get("name") or "").strip()
+                if ind_name:
+                    info["업종"] = ind_name
         except Exception:
             pass
 
@@ -5202,125 +5240,20 @@ def _fetch_naver_all_raw(code):
         except Exception:
             pass
 
-    # Phase 2-A (조건부): 핵심 필드가 비어 있을 때만 PC main.naver HTML 보완 호출 (평소 0회 호출)
-    need_main_pc = (
-        info["업종"] == "-"
-        or pd.isna(info["상장주식수"])
-        or pd.isna(info["현재시가총액_억원"])
-        or pd.isna(info["전일종가"])
-        or not info["시장구분"]
-    )
-    rp = _get(f"https://finance.naver.com/item/main.naver?code={code}", PC_HEADERS) if need_main_pc else None
-    if rp is not None:
-        try:
-            html_txt = decode_naver_html(rp)
-            soup = make_soup(html_txt)
-
-            if info["업종"] == "-":
-                sec_a = soup.select_one("h4.h_sub.sub_tit7 a")
-                if sec_a:
-                    info["업종"] = sec_a.get_text(strip=True)
-            if pd.isna(info["PER"]):
-                per_em = soup.select_one("em#_per")
-                if per_em:
-                    info["PER"] = parse_number(per_em.get_text())
-            if pd.isna(info["FWD_PER_12M"]):
-                cns_per = soup.select_one("em#_cns_per")
-                if cns_per:
-                    info["FWD_PER_12M"] = parse_number(cns_per.get_text())
-            if not info["시장구분"]:
-                if soup.select_one("img.kosdaq"):
-                    info["시장구분"] = "코스닥"
-                elif soup.select_one("img.kospi"):
-                    info["시장구분"] = "코스피"
-
-            if pd.isna(info["전일종가"]):
-                exday = soup.select_one("table.no_info td.first span.blind")
-                if exday:
-                    info["전일종가"] = parse_number(exday.get_text())
-
-            if pd.isna(info["현재시가총액_억원"]):
-                msum_em = soup.select_one("em#_market_sum")
-                if msum_em:
-                    mval = parse_korean_amount_eok(msum_em.get_text(" ", strip=True))
-                    if pd.notna(mval) and mval > 0:
-                        info["현재시가총액_억원"] = mval
-
-            aside = soup.select_one("div#tab_con1")
-            if aside:
-                for tr in aside.select("tr"):
-                    th, td = tr.select_one("th"), tr.select_one("td")
-                    if not th or not td:
-                        continue
-                    lbl = re.sub(r"\s+", "", th.get_text(strip=True))
-                    txt = td.get_text(" ", strip=True)
-                    if "시가총액" in lbl and "순위" not in lbl and pd.isna(info["현재시가총액_억원"]):
-                        mval = parse_korean_amount_eok(txt)
-                        if pd.notna(mval) and mval > 0:
-                            info["현재시가총액_억원"] = mval
-                    elif "상장주식수" in lbl and pd.isna(info["상장주식수"]):
-                        scnt = parse_number(txt)
-                        if pd.notna(scnt) and scnt > 0:
-                            info["상장주식수"] = scnt
-                    elif "액면가" in lbl and pd.isna(info["액면가"]):
-                        m_par = re.search(r"([0-9,]+)\s*원", txt)
-                        if m_par:
-                            info["액면가"] = parse_number(m_par.group(1))
-
-            wc = soup.select_one("div.wrap_company")
-            if wc:
-                wc_txt = wc.get_text(" ", strip=True)
-                for kw in ("관리종목", "투자주의환기", "거래정지", "정리매매", "투자경고", "투자위험"):
-                    if kw in wc_txt and kw not in info["네이버상태배지"]:
-                        info["네이버상태배지"].append(kw)
-        except Exception:
-            pass
-
-    need_sise = pd.isna(info["상장주식수"]) or pd.isna(info["현재시가총액_억원"]) or pd.isna(info["전일종가"])
-    need_poll = (resps.get("poll") is None) and (pd.isna(info["전일종가"]) or pd.isna(info["현재가"]))
-    if need_sise or need_poll:
-        fb_tasks = {}
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            if need_sise:
-                fb_tasks[pool.submit(_get, f"https://finance.naver.com/item/sise.naver?code={code}", PC_HEADERS)] = "sise"
-            if need_poll:
-                fb_tasks[pool.submit(_get, f"https://polling.finance.naver.com/api/realtime?query=SERVICE_ITEM:{code}", PC_HEADERS, (2.5, 4.0))] = "poll"
-            fb_resps = {fb_tasks[f]: f.result() for f in as_completed(fb_tasks)}
-
-        rs = fb_resps.get("sise")
-        if rs is not None:
+    # Phase 2 (경량 폴백): 1차 병렬 호출에서 실시간 체결/전일 종가를 못 받은 경우에만
+    #  네이버 실시간 polling API를 1회 재시도한다.
+    #  ※ finance.naver.com/item/main.naver · sise.naver HTML은 2026년 사이트 개편(Next.js)으로
+    #    기존 셀렉터(#_market_sum, div#tab_con1, em#_per, table.type2 등)가 모두 사라져 더는 쓰지 않는다.
+    #    (이전 코드는 매 조회마다 100KB HTML 2건을 순차로 받아 약 1.5~2초를 낭비했다.)
+    if pd.isna(info["전일종가"]) or pd.isna(info["현재가"]):
+        rpol_fb = _get(
+            f"https://polling.finance.naver.com/api/realtime?query=SERVICE_ITEM:{code}",
+            PC_HEADERS,
+            timeout=(2.0, 3.5),
+        )
+        if rpol_fb is not None:
             try:
-                s_soup = make_soup(decode_naver_html(rs))
-                if pd.isna(info["현재시가총액_억원"]):
-                    ms = s_soup.select_one("#_sise_market_sum")
-                    if ms:
-                        mval = parse_korean_amount_eok(ms.get_text(" ", strip=True))
-                        if pd.notna(mval) and mval > 0:
-                            info["현재시가총액_억원"] = mval
-                for tr in s_soup.select("table.type2 tr"):
-                    cells = tr.find_all(["th", "td"])
-                    for idx_c in range(0, len(cells) - 1, 2):
-                        lbl = re.sub(r"\s+", "", cells[idx_c].get_text(strip=True))
-                        val_txt = cells[idx_c + 1].get_text(" ", strip=True)
-                        if "상장주식수" in lbl and pd.isna(info["상장주식수"]):
-                            scnt = parse_number(val_txt)
-                            if pd.notna(scnt) and scnt > 0:
-                                info["상장주식수"] = scnt
-                        elif "전일가" in lbl and pd.isna(info["전일종가"]):
-                            pv = parse_number(val_txt)
-                            if pd.notna(pv) and pv > 0:
-                                info["전일종가"] = pv
-                        elif "시가총액" in lbl and "순위" not in lbl and pd.isna(info["현재시가총액_억원"]):
-                            mval = parse_korean_amount_eok(val_txt)
-                            if pd.notna(mval) and mval > 0:
-                                info["현재시가총액_억원"] = mval
-            except Exception:
-                pass
-
-        rpol = fb_resps.get("poll")
-        if rpol is not None:
-            try:
-                areas = (rpol.json().get("result") or {}).get("areas") or []
+                areas = (rpol_fb.json().get("result") or {}).get("areas") or []
                 for area in areas:
                     for d_it in area.get("datas") or []:
                         if pd.isna(info["전일종가"]) and d_it.get("pcv"):
@@ -5619,6 +5552,49 @@ def _extract_hy_from_singl_acnt(rows):
     return None, np.nan, np.nan
 
 
+STANDARD_PAR_VALUES = (10, 20, 50, 100, 200, 500, 1000, 2500, 5000, 10000, 20000, 50000)
+
+
+def _estimate_par_value(capital_eok, istc_total, now_to_isu_total):
+    """DART 자본금(억원)과 발행주식총수로 액면가를 추정한다.
+
+    - 자본금 = 액면가 × 발행주식수 이므로, 두 가지 주식수(DART '발행한 주식의 총수'와
+      '현재까지 발행한 주식의 총수')로 계산한 후보 중 표준 액면가(100/500/1,000/5,000원 등)에
+      가장 가까운 값을 6% 이내 허용오차로 채택한다. (주식소각 여부에 따라 둘 중 하나가 맞는다)
+    - 신뢰할 후보가 없으면 NaN.
+    """
+    try:
+        if capital_eok is None or pd.isna(capital_eok) or float(capital_eok) <= 0:
+            return np.nan
+        cap_won = float(capital_eok) * 1e8
+    except Exception:
+        return np.nan
+    cands = []
+    for base in (istc_total, now_to_isu_total):
+        try:
+            if base is not None and not pd.isna(base) and float(base) > 0:
+                p = cap_won / float(base)
+                if 5.0 <= p <= 500000.0:
+                    cands.append(p)
+        except Exception:
+            continue
+    if not cands:
+        return np.nan
+    best_nearest, best_rel, best_raw = None, None, None
+    for p in cands:
+        nearest = min(STANDARD_PAR_VALUES, key=lambda s: abs(p - s))
+        rel = abs(p - nearest) / nearest
+        if best_rel is None or rel < best_rel:
+            best_nearest, best_rel, best_raw = nearest, rel, p
+    if best_rel is not None and best_rel <= 0.06:
+        return float(best_nearest)
+    # 표준 액면가에 가깝지 않으면 발행주식수 기준 후보를 반올림해 참고값으로만 사용
+    if best_raw is not None and best_raw >= 50.0:
+        step = 10.0 if best_raw < 1000.0 else 100.0
+        return float(round(round(best_raw / step) * step))
+    return np.nan
+
+
 def fetch_dart_shares_fallback(code, corp_code, api_key):
     """네이버 상장주식수가 누락된 예외 종목에서만 호출하는 DART 발행주식총수 보완 함수"""
     if not corp_code or not api_key:
@@ -5686,6 +5662,9 @@ def _fetch_dart_all_raw(code, corp_code, api_key, corp_err_msg=""):
         "최대주주변경횟수_1년": 0,
         "최대주주담보현황": [],
         "dart_상장주식수": np.nan,
+        "dart_발행주식수_총수_istc": np.nan,
+        "dart_발행주식수_총수_now": np.nan,
+        "dart_액면가": np.nan,
         "cb_df": pd.DataFrame(),
         "cb_total_eok": 0.0,
         "벌점공시목록_2년": [],
@@ -5726,9 +5705,14 @@ def _fetch_dart_all_raw(code, corp_code, api_key, corp_err_msg=""):
     hy_req_years = [cur_yr] if cur_mo >= 9 else ([cur_yr - 1] if cur_mo <= 7 else [cur_yr, cur_yr - 1])
     audit_req_years = [cur_yr - 1, cur_yr - 2] if cur_mo >= 5 else [cur_yr - 1, cur_yr - 2, cur_yr - 3]
 
-    # Phase 1: 총 7~9건 경량 API를 max_workers=10으로 단일 왕복 동시 완료!
+    # Phase 1: 가벼운 API를 max_workers=14로 단일 왕복 동시 호출
+    #  - 주식의 총수(stockTotqySttus)도 이 단계에서 병렬로 받아 상장주식수·액면가를 바로 산출
+    #    (네이버가 상장주식수를 제공하지 않게 되어 매 종목 DART 보완 호출이 필요해짐 → 병렬 배치로 흡수)
+    is_pref_code = bool(re.search(r"[5789KLM]$", str(code).upper()))
+    target_se = "우선주" if is_pref_code else "보통주"
+    totqy_specs = [(cur_yr, "11014"), (cur_yr, "11012"), (cur_yr, "11013"), (cur_yr - 1, "11011")]
     phase1_res = {}
-    with ThreadPoolExecutor(max_workers=10) as pool:
+    with ThreadPoolExecutor(max_workers=14) as pool:
         futs = {}
         for yr in fin_req_years:
             futs[pool.submit(
@@ -5748,16 +5732,26 @@ def _fetch_dart_all_raw(code, corp_code, api_key, corp_err_msg=""):
                 {"crtfc_key": key_s, "corp_code": corp_code, "bsns_year": str(yr), "reprt_code": "11011"},
                 tracker, t_lock
             )] = ("audit", yr)
-        futs[pool.submit(
-            dart_get_json, session, "https://opendart.fss.or.kr/api/list.json",
-            {"crtfc_key": key_s, "corp_code": corp_code, "bgn_de": bgn_2y, "end_de": end_de, "page_no": 1, "page_count": 100},
-            tracker, t_lock
-        )] = ("list", 1)
+        # 공시 목록(최근 2년)은 최대 4페이지까지 필요한 만큼만 사용한다.
+        #  (page 1의 total_page를 기다렸다가 2차 왕복으로 2~4페이지를 받으면 응답이 느린
+        #   DART에서 왕복이 하나 더 늘어나므로, 1~4페이지를 한 왕복에 모두 요청한다)
+        for pno_lst in (1, 2, 3, 4):
+            futs[pool.submit(
+                dart_get_json, session, "https://opendart.fss.or.kr/api/list.json",
+                {"crtfc_key": key_s, "corp_code": corp_code, "bgn_de": bgn_2y, "end_de": end_de, "page_no": pno_lst, "page_count": 100},
+                tracker, t_lock
+            )] = ("list", pno_lst)
         futs[pool.submit(
             dart_get_json, session, "https://opendart.fss.or.kr/api/cvbdIsDecsn.json",
             {"crtfc_key": key_s, "corp_code": corp_code, "bgn_de": bgn_3y, "end_de": end_de},
             tracker, t_lock
         )] = ("cb", 0)
+        for yr_tq, rpt_tq in totqy_specs:
+            futs[pool.submit(
+                dart_get_json, session, "https://opendart.fss.or.kr/api/stockTotqySttus.json",
+                {"crtfc_key": key_s, "corp_code": corp_code, "bsns_year": str(yr_tq), "reprt_code": rpt_tq},
+                tracker, t_lock
+            )] = ("totqy", yr_tq, rpt_tq)
 
         for fut in as_completed(futs):
             phase1_res[futs[fut]] = fut.result()
@@ -5766,6 +5760,32 @@ def _fetch_dart_all_raw(code, corp_code, api_key, corp_err_msg=""):
         out["dart_ok"] = False
         out["dart_error_reason"] = "Open DART API 오류가 발생했습니다: " + tracker["fatal_errors"][0]
         return out
+
+    # 주식의 총수(stockTotqySttus) 파싱: 우선순위(최근 분기→반기→1분기→전년 사업보고서)대로
+    #  대상 주식구분(보통주/우선주)의 발행주식수와 사원 합계를 확보한다.
+    for yr_tq, rpt_tq in totqy_specs:
+        d_tq = phase1_res.get(("totqy", yr_tq, rpt_tq))
+        if not d_tq or str(d_tq.get("status", "")) != "000" or not d_tq.get("list"):
+            continue
+        common_sh_tq, tot_istc_tq, tot_now_tq = np.nan, np.nan, np.nan
+        for row_tq in d_tq["list"]:
+            se_tq = str(row_tq.get("se", "")).strip()
+            if target_se in se_tq and pd.isna(common_sh_tq):
+                v_sh = parse_number(row_tq.get("istc_totqy"))
+                if pd.notna(v_sh) and v_sh > 0:
+                    common_sh_tq = v_sh
+            if se_tq == "합계":
+                v_istc = parse_number(row_tq.get("istc_totqy"))
+                v_now = parse_number(row_tq.get("now_to_isu_stock_totqy"))
+                if pd.notna(v_istc) and v_istc > 0:
+                    tot_istc_tq = v_istc
+                if pd.notna(v_now) and v_now > 0:
+                    tot_now_tq = v_now
+        if pd.notna(common_sh_tq):
+            out["dart_상장주식수"] = common_sh_tq
+            out["dart_발행주식수_총수_istc"] = tot_istc_tq if pd.notna(tot_istc_tq) else common_sh_tq
+            out["dart_발행주식수_총수_now"] = tot_now_tq if pd.notna(tot_now_tq) else out["dart_발행주식수_총수_istc"]
+            break
 
     merged_by_yr = {}
     for req_yr in sorted(fin_req_years):
@@ -5799,15 +5819,9 @@ def _fetch_dart_all_raw(code, corp_code, api_key, corp_err_msg=""):
             need_fin_all_fb = True
 
     phase2_res = {}
-    if extra_pages or need_fin_all_fb or (hy_best is None and cur_mo >= 9):
+    if need_fin_all_fb or (hy_best is None and cur_mo >= 9):
         with ThreadPoolExecutor(max_workers=6) as pool:
             futs2 = {}
-            for pno in extra_pages:
-                futs2[pool.submit(
-                    dart_get_json, session, "https://opendart.fss.or.kr/api/list.json",
-                    {"crtfc_key": key_s, "corp_code": corp_code, "bgn_de": bgn_2y, "end_de": end_de, "page_no": pno, "page_count": 100},
-                    tracker, t_lock
-                )] = ("list", pno)
             if need_fin_all_fb:
                 for yr in (cur_yr - 1, cur_yr - 2):
                     for fsd in ("CFS", "OFS"):
@@ -5845,6 +5859,20 @@ def _fetch_dart_all_raw(code, corp_code, api_key, corp_err_msg=""):
         out["fin_5y_df"] = pd.DataFrame({
             f"{yr}.12({merged_by_yr[yr][0]})": merged_by_yr[yr][1] for yr in keep_yrs
         })
+
+    # 액면가 추정: 자본금(최신 사업년도) ÷ 발행주식총수 (네이버가 액면가를 더 이상 제공하지 않음)
+    if pd.isna(out["dart_액면가"]) and pd.notna(out["dart_상장주식수"]):
+        try:
+            if not out["fin_5y_df"].empty and "자본금" in out["fin_5y_df"].index:
+                cap_series = out["fin_5y_df"].loc["자본금"].dropna()
+                if not cap_series.empty:
+                    out["dart_액면가"] = _estimate_par_value(
+                        cap_series.iloc[-1],
+                        out.get("dart_발행주식수_총수_istc"),
+                        out.get("dart_발행주식수_총수_now"),
+                    )
+        except Exception:
+            pass
 
     if hy_best is not None:
         hy_yr, fs_div, hy_eq, hy_cap = hy_best
@@ -5889,7 +5917,7 @@ def _fetch_dart_all_raw(code, corp_code, api_key, corp_err_msg=""):
     if list_p1 and str(list_p1.get("status", "")) == "000":
         all_discs.extend(list_p1.get("list", []))
     for pno in extra_pages:
-        lp = phase2_res.get(("list", pno))
+        lp = phase1_res.get(("list", pno))
         if lp and str(lp.get("status", "")) == "000":
             all_discs.extend(lp.get("list", []))
 
@@ -7587,7 +7615,12 @@ except Exception:
 
 with st.sidebar:
     st.header("⚙️ 심사 조건 및 API 설정")
-    dart_api_key = st.text_input("Open DART 인증키 (40자리)", value=DEFAULT_DART_KEY, type="password")
+    dart_api_key = st.text_input(
+        "Open DART 인증키 (40자리)",
+        value=DEFAULT_DART_KEY,
+        type="password",
+        help="환경변수/Secrets에 DART_API_KEY(또는 OPENDART_API_KEY)를 등록하면 자동으로 채워집니다. 키는 코드에 저장되지 않습니다.",
+    )
     code_to_corp, name_to_code, code_to_name, corp_map_err = load_dart_corp_maps(dart_api_key)
     if code_to_corp:
         st.caption(f"✅ Open DART 연결 완료 ({len(code_to_corp):,}개 상장사)")
@@ -7608,6 +7641,13 @@ with st.sidebar:
     st.session_state.setdefault("bl_gsheet_name_input", DEFAULT_BLACKLIST_SHEET_NAME)
     st.session_state.setdefault("rt_gsheet_name_input", DEFAULT_RIGHTS_SHEET_NAME)
     st.session_state.setdefault("bl_sa_json_input", "")
+    # 환경변수가 빈 문자열이거나 이전 화면에서 빈 값이 들어온 경우 기본 시트명으로 복원
+    if not str(st.session_state.get("bl_gsheet_name_input") or "").strip():
+        st.session_state["bl_gsheet_name_input"] = DEFAULT_BLACKLIST_SHEET_NAME
+    if not str(st.session_state.get("rt_gsheet_name_input") or "").strip():
+        st.session_state["rt_gsheet_name_input"] = DEFAULT_RIGHTS_SHEET_NAME
+    if not str(st.session_state.get("bl_gsheet_url_input") or "").strip():
+        st.session_state["bl_gsheet_url_input"] = DEFAULT_BLACKLIST_SHEET_URL
 
     _env_sa_check, _env_sa_src, _ = _resolve_google_service_account_info(st.session_state.get("bl_sa_json_input", ""))
 
@@ -7618,8 +7658,8 @@ with st.sidebar:
             help="구글 시트 일반 액세스를 '제한됨(액세스 권한이 있는 사용자만)' 그대로 두고 서비스계정 이메일만 '뷰어'로 추가해 연동합니다.",
         )
         sh_c1, sh_c2 = st.columns(2)
-        sh_c1.text_input("블랙리스트 시트명", key="bl_gsheet_name_input")
-        sh_c2.text_input("권리락설정 시트명", key="rt_gsheet_name_input")
+        sh_c1.text_input("블랙리스트 시트명", key="bl_gsheet_name_input", help="기본값: 블랙리스트_검색")
+        sh_c2.text_input("권리락설정 시트명", key="rt_gsheet_name_input", help="기본값: 권리락설정")
         if bl_sheet_url.strip().startswith("http"):
             st.markdown(f"👉 [원본 구글 스프레드시트 열기]({bl_sheet_url.strip()})")
 
@@ -7627,12 +7667,12 @@ with st.sidebar:
         if _env_sa_check:
             st.caption(f"🔐 **서비스계정 연결 준비됨** ({_env_sa_src})")
             st.code(_env_sa_check["client_email"], language=None)
-            st.caption("↑ 구글 시트 `[공유]`에 이 이메일을 **`뷰어`**로 추가하면 `블랙리스트_검색` · `권리락설정` 2개 시트를 즉시 읽어옵니다.")
+            st.caption("↑ 구글 시트 [공유]에 이 이메일을 '뷰어'로 추가하면 `블랙리스트_검색` · `권리락설정` 2개 시트를 즉시 읽어옵니다.")
         else:
             st.caption(
                 "🔐 **[방법 A] 비공개 시트 영구 연동 (3단계):**  \n"
-                "① 구글 시트 `[공유]`에 서비스계정 이메일 **`뷰어`** 추가  \n"
-                "② Cloudtype 환경변수 **`GOOGLE_SERVICE_ACCOUNT_B64`** 등록  \n"
+                "① 구글 시트 [공유]에 서비스계정 이메일 '뷰어' 추가  \n"
+                "② Cloudtype 환경변수 `GOOGLE_SERVICE_ACCOUNT_B64` 등록  \n"
                 "③ 아래 입력칸에 JSON/Base64 붙여넣기로 즉시 테스트 가능"
             )
 
@@ -7891,13 +7931,19 @@ with main_tab_rms:
                 dt_news += dt_news2
 
             if pd.isna(naver["상장주식수"]) and dart.get("dart_ok"):
-                dart_sh = fetch_dart_shares_fallback(target_code, corp_code, dart_api_key)
+                # 상장주식수는 DART 병렬 배치에서 이미 받아온 값(dart_상장주식수)을 우선 사용하고,
+                #  비어 있을 때만 기존 보완 함수로 재조회한다.
+                dart_sh = dart.get("dart_상장주식수")
+                if dart_sh is None or pd.isna(dart_sh):
+                    dart_sh = fetch_dart_shares_fallback(target_code, corp_code, dart_api_key)
                 if pd.notna(dart_sh):
                     naver["상장주식수"] = dart_sh
                     naver["상장주식수_출처"] = "DART"
                     compute_prev_market_cap(naver)
                     if pd.notna(naver["5일평균거래량"]) and naver["상장주식수"] > 0:
                         naver["월환산거래회전율_pct"] = round(((naver["5일평균거래량"] * 20.0) / naver["상장주식수"]) * 100.0, 2)
+            if pd.isna(naver.get("액면가")) and pd.notna(dart.get("dart_액면가")):
+                naver["액면가"] = dart["dart_액면가"]
 
             st.session_state["recent_stocks"] = update_recent_stocks(
                 st.session_state.get("recent_stocks", []),
@@ -8501,13 +8547,29 @@ with main_tab_rms:
                 st.warning("**상폐제도 개선안 및 추가 모니터링 경보:**\n- " + "\n- ".join(rms["extra_warnings"]))
 
         st.markdown("**📝 최종 RMS 통합 검토의견서 (품의·결재 복사용)**")
-        st.text_area("RMS 통합 검토의견서", value=rms["summary_text"], height=215, label_visibility="collapsed")
+        # 위젯 상태 고정 버그 방지: 종목/내용이 바뀌면 반드시 새 위젯으로 다시 그린다.
+        #  (고정 key/no-key text_area는 이전 종목의 의견서가 그대로 남는 사례가 있었음)
+        _summary_txt = str(rms.get("summary_text") or "")
+        _summary_sig = hashlib.md5(f"{target_code}|{_summary_txt}".encode("utf-8")).hexdigest()[:10]
+        _summary_key = f"rms_summary_{target_code}_{_summary_sig}"
+        for _old_key in [k for k in list(st.session_state.keys()) if str(k).startswith("rms_summary_") and k != _summary_key]:
+            try:
+                del st.session_state[_old_key]
+            except Exception:
+                pass
+        st.text_area(
+            "RMS 통합 검토의견서",
+            value=_summary_txt,
+            height=215,
+            label_visibility="collapsed",
+            key=_summary_key,
+        )
 
         with st.expander("📱 모바일 · 종목 바로가기 링크 공유 안내"):
             encoded_nm = urllib.parse.quote(str(naver["종목명"]))
             st.markdown(
                 f"- **현재 종목 바로가기 쿼리:** `?q={encoded_nm}` "
-                f"(대시보드 주소 뒤에 붙여서 카카오톡·메신저로 공유하면 모바일에서 바로 **`{naver['종목명']}`** 심사 화면이 열립니다)"
+                f"(대시보드 주소 뒤에 붙여서 카카오톡·메신저로 공유하면 모바일에서 바로 **{naver['종목명']}** 심사 화면이 열립니다)"
             )
 
 with main_tab_bl:
