@@ -1301,7 +1301,8 @@ def render_responsive_status_table(df, status_col):
 #       및 기존 2시트('50%'/'100%') 구조 모두 자동 인식
 #     - 1순위: Google Sheets gviz CSV 직접 조회 (대상 시트만 초고속 수신 + 날짜 포맷 그대로 반영)
 #     - 2순위: Google Sheets export?format=xlsx 폴백 (전체 시트명 자동 탐색 + 엑셀 시리얼 날짜 자동 변환)
-#     - 3순위(선택): Secrets/환경변수 GOOGLE_SERVICE_ACCOUNT_JSON 설정 시 비공개 시트도 gspread 자동 지원
+#     - [방법 A] Secrets/환경변수 GOOGLE_SERVICE_ACCOUNT_B64(또는 GOOGLE_SERVICE_ACCOUNT_JSON) 설정 시
+#       서비스계정으로 비공개 시트를 Google Sheets API v4 REST로 직접 조회 (gspread 불필요)
 # ==============================================================================
 def _extract_google_sheet_id(url_or_id):
     s = str(url_or_id or "").strip()
@@ -1731,36 +1732,44 @@ def _parse_service_account_input(raw_text_or_dict):
                     sa = json.load(f)
             except Exception as e:
                 return None, f"서비스계정 파일 읽기 오류({type(e).__name__})"
-        # 2) 원본 JSON 문자열
-        if sa is None and raw_s.startswith("{"):
+        # 2) 원본 JSON 문자열 (BOM 허용)
+        if sa is None and raw_s.lstrip("\ufeff").startswith("{"):
+            raw_json = raw_s.lstrip("\ufeff")
             try:
-                sa = json.loads(raw_s)
+                sa = json.loads(raw_json)
             except Exception:
                 # Cloudtype/환경변수에서 private_key 실제 줄바꿈으로 파싱 실패 시 보정
                 try:
-                    fixed = re.sub(r"\r?\n", "\\\\n", raw_s)
+                    fixed = re.sub(r"\r?\n", "\\\\n", raw_json)
                     sa = json.loads(fixed)
                 except Exception as e:
                     return None, f"서비스계정 JSON 형식 오류({type(e).__name__})"
-        # 3) Base64 인코딩된 JSON 문자열
+        # 3) Base64 인코딩된 JSON 문자열 (표준/URL-safe Base64 · 줄바꿈/패딩 누락 · BOM 허용)
         if sa is None:
+            b64_clean = re.sub(r"\s+", "", raw_s).replace("-", "+").replace("_", "/").strip("=")
+            pad = "=" * ((4 - len(b64_clean) % 4) % 4)
             try:
-                b64_clean = re.sub(r"\s+", "", raw_s)
-                pad = "=" * ((4 - len(b64_clean) % 4) % 4)
-                decoded = base64.b64decode(b64_clean + pad).decode("utf-8")
-                sa = json.loads(decoded)
+                decoded = base64.b64decode(b64_clean + pad, validate=True).decode("utf-8-sig")
             except Exception:
                 return None, "서비스계정 키 형식이 올바르지 않습니다 (JSON 또는 Base64 문자열 입력)."
+            try:
+                sa = json.loads(decoded)
+            except Exception as e:
+                return None, f"Base64는 해독됐지만 서비스계정 JSON 형식 오류({type(e).__name__})"
 
     if not isinstance(sa, dict):
         return None, "서비스계정 JSON은 객체({ ... }) 형태여야 합니다."
 
     email = str(sa.get("client_email") or "").strip()
     pkey = str(sa.get("private_key") or "").strip()
-    if pkey and "\\n" in pkey and "\n" not in pkey:
-        pkey = pkey.replace("\\n", "\n")
+    if pkey:
+        # private_key 안의 문자 그대로의 '\\n'(백슬래시+n)과 CRLF를 실제 줄바꿈으로 통일
+        #  (이미 실제 줄바꿈이 섞여 있어도 남아 있는 '\\n'을 모두 치환)
+        pkey = pkey.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\r\n", "\n").strip()
     sa["client_email"] = email
     sa["private_key"] = pkey
+    if not str(sa.get("token_uri") or "").strip():
+        sa["token_uri"] = "https://oauth2.googleapis.com/token"
 
     if not email or not pkey or "PRIVATE KEY" not in pkey:
         return None, "서비스계정 JSON에 client_email 또는 private_key가 누락되었습니다."
@@ -2145,6 +2154,44 @@ class GoogleSheetsAPIError(RuntimeError):
         self.diag = dict(diag or {})
 
 
+def _redact_gsheet_secret_text(text):
+    """오류 진단 문구에 서비스계정 개인키·긴 Base64 시크릿이 섞여 나오지 않도록 마스킹"""
+    s = str(text or "")
+    if not s:
+        return ""
+    s = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", "[REDACTED PRIVATE KEY]", s, flags=re.DOTALL)
+    s = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "[REDACTED PRIVATE KEY]", s)
+    s = re.sub(r"(\"private_key\"\s*:\s*\")[^\"]*(\")", r"\1[REDACTED]\2", s)
+    s = re.sub(r"[A-Za-z0-9_\-+/]{200,}={0,2}", "[REDACTED]", s)
+    return s
+
+
+def _render_gsheet_auth_status_hint(bl_data):
+    """구글 시트 오류 화면의 다음 조치 안내
+    - 서비스계정 키가 이미 서버에 전달된 경우(sa_auth/sa_parse)에는 '키를 다시 등록하세요' 안내를 반복하지 않는다.
+    - 키가 아예 없는 경우(private_needs_auth 등)에만 등록 체크리스트를 보여 준다."""
+    ek = str((bl_data or {}).get("error_kind") or "")
+    if ek == "sa_parse":
+        st.info(
+            "🔐 서버에 전달된 서비스계정 키 값을 해석하지 못했습니다(위 오류 사유 참고). "
+            "`GOOGLE_SERVICE_ACCOUNT_B64`에 Base64 인코딩된 서비스계정 JSON 원문 전체가 잘리지 않고 들어갔는지 확인해 주세요."
+        )
+    elif ek == "sa_auth":
+        st.info(
+            "🔐 서비스계정 키는 앱에 전달되어 Google 인증을 시도했습니다. 키를 다시 등록할 필요는 없고, "
+            "위 오류 원인(시트 공유 권한·시트 이름·Google Sheets API 사용 설정 등)을 해결한 뒤 "
+            "[🔄 구글 시트에서 지금 업데이트]를 누르면 됩니다."
+        )
+    else:
+        st.info(
+            "**🔒 [방법 A] 비공개 구글 시트 연동 체크리스트 (외부 공개 불필요):**\n"
+            "1. 구글 시트 일반 액세스는 '제한됨' 그대로 두고, 우측 상단 [공유]에서 Google 서비스계정 이메일을 '뷰어'로 추가하세요.\n"
+            "2. Cloudtype 앱 환경변수 `GOOGLE_SERVICE_ACCOUNT_B64`(권장 · Base64 인코딩된 서비스계정 JSON 전체)를 등록하세요. "
+            "GitHub Secrets에만 저장한 값은 `.github/workflows/deploy.yml`의 `options.env`에 함께 적어야 배포 시 앱으로 전달됩니다.\n"
+            "3. Google Cloud 콘솔에서 `Google Sheets API`가 사용(ENABLE) 상태인지 확인한 뒤 아래 업데이트 버튼을 누르세요."
+        )
+
+
 def _render_gsheet_error_diag_ui(bl_data, key_prefix="gs_err"):
     """사이드바·탭 공용: 구글 API 원본 오류 상세(HTTP 코드·원본 메시지·JSON·호출정보)를 화면에 표시"""
     if not bl_data or bl_data.get("loaded"):
@@ -2154,8 +2201,8 @@ def _render_gsheet_error_diag_ui(bl_data, key_prefix="gs_err"):
         return
     http_st = diag.get("http_status")
     api_st = diag.get("api_status") or "-"
-    api_msg = diag.get("api_message") or "-"
-    raw_body = diag.get("raw_body") or ""
+    api_msg = _redact_gsheet_secret_text(diag.get("api_message") or "-") or "-"
+    raw_body = _redact_gsheet_secret_text(diag.get("raw_body") or "")
     hdr_lbl = (
         f"🔍 구글 API 원본 오류 상세 (HTTP {http_st} · {api_st})"
         if http_st else "🔍 구글 API 원본 오류 상세"
@@ -2211,13 +2258,13 @@ def _fetch_google_sheet_via_service_account(
         token = _get_google_sa_access_token(sa_info, session, force_refresh=force_refresh)
     except Exception as tok_e:
         raise GoogleSheetsAPIError(
-            str(tok_e),
+            _redact_gsheet_secret_text(str(tok_e)),
             diag={
                 "http_status": None,
                 "api_status": "OAUTH_TOKEN_ERROR",
                 "api_reason": type(tok_e).__name__,
-                "api_message": str(tok_e),
-                "raw_body": str(tok_e),
+                "api_message": _redact_gsheet_secret_text(str(tok_e)),
+                "raw_body": _redact_gsheet_secret_text(str(tok_e)),
                 "endpoint": str(sa_info.get("token_uri") or "https://oauth2.googleapis.com/token"),
                 "sa_email": sa_email,
                 "sa_src": sa_src_desc,
@@ -2264,8 +2311,8 @@ def _fetch_google_sheet_via_service_account(
             "http_status": resp.status_code,
             "api_status": api_status or f"HTTP_{resp.status_code}",
             "api_reason": api_reason,
-            "api_message": err_msg,
-            "raw_body": raw_pretty,
+            "api_message": _redact_gsheet_secret_text(err_msg),
+            "raw_body": _redact_gsheet_secret_text(raw_pretty),
             "endpoint": endpoint_label,
             "sa_email": sa_email,
             "sa_src": sa_src_desc,
@@ -2463,19 +2510,19 @@ def _fetch_blacklist_from_google_sheet_raw(
                 force_refresh=force_refresh,
             )
         except GoogleSheetsAPIError as gse:
-            empty_err["error"] = gse.user_message
+            empty_err["error"] = _redact_gsheet_secret_text(gse.user_message)
             empty_err["error_kind"] = "sa_auth"
             empty_err["error_diag"] = gse.diag
             return empty_err
         except Exception as e:
-            empty_err["error"] = str(e)
+            empty_err["error"] = _redact_gsheet_secret_text(str(e))
             empty_err["error_kind"] = "sa_auth"
             empty_err["error_diag"] = {
                 "http_status": None,
                 "api_status": type(e).__name__,
                 "api_reason": "",
-                "api_message": str(e),
-                "raw_body": repr(e),
+                "api_message": _redact_gsheet_secret_text(str(e)),
+                "raw_body": _redact_gsheet_secret_text(repr(e)),
                 "endpoint": "service_account",
                 "sa_email": sa_info.get("client_email", ""),
                 "sa_src": sa_src_desc,
@@ -2553,9 +2600,11 @@ def _fetch_blacklist_from_google_sheet_raw(
     if is_private_detected:
         empty_err["error_kind"] = "private_needs_auth"
         empty_err["error"] = (
-            "현재 시트는 '제한됨 (액세스 권한이 있는 사용자만 열람 가능)' 상태입니다. "
-            "시트를 외부에 공개하지 않고 연동하려면 [방법 A]: ① 구글 시트 [공유]에 서비스계정 이메일을 '뷰어'로 추가하고, "
-            "② Cloudtype 환경변수 `GOOGLE_SERVICE_ACCOUNT_B64` (또는 왼쪽 사이드바 [⚙️ 비공개 구글 시트 인증 설정])에 서비스계정 키를 등록해 주세요."
+            "현재 시트는 '제한됨(액세스 권한이 있는 사용자만 열람 가능)' 상태이고, 앱 서버에는 구글 서비스계정 키가 전달되지 않았습니다. "
+            "[방법 A] ① 구글 시트 [공유]에 서비스계정 이메일을 '뷰어'로 추가하고, "
+            "② Cloudtype 앱 환경변수 `GOOGLE_SERVICE_ACCOUNT_B64`에 Base64 인코딩된 서비스계정 JSON 전체를 등록해 주세요 "
+            "(GitHub Secrets에만 저장된 값은 배포 워크플로 `.github/workflows/deploy.yml`의 `options.env`에 적어야 앱으로 전달됩니다). "
+            "또는 왼쪽 사이드바 [⚙️ 비공개 구글 시트 인증 설정]에 키를 붙여넣어 즉시 시험해 볼 수 있습니다."
         )
     else:
         empty_err["error"] = (
@@ -2579,7 +2628,7 @@ def load_active_blacklist(
     sa_ov = str(sa_json_override or "").strip()
 
     auth_sig = hashlib.sha256(
-        f"{sa_ov[:80]}|{bool(get_secret_or_env('GOOGLE_SERVICE_ACCOUNT_B64',''))}|{bool(get_secret_or_env('GOOGLE_SERVICE_ACCOUNT_JSON',''))}|{bool(get_secret_or_env('GOOGLE_SA_CLIENT_EMAIL',''))}".encode("utf-8")
+        f"{hashlib.sha256(sa_ov.encode('utf-8')).hexdigest()}|{bool(get_secret_or_env('GOOGLE_SERVICE_ACCOUNT_B64',''))}|{bool(get_secret_or_env('GOOGLE_SERVICE_ACCOUNT_JSON',''))}|{bool(get_secret_or_env('GOOGLE_SA_CLIENT_EMAIL',''))}".encode("utf-8")
     ).hexdigest()[:12]
     cache_key = ("bl_gsheet_v46", _extract_google_sheet_id(url_use) or url_use, sh_use, rt_use, auth_sig)
 
@@ -2648,6 +2697,7 @@ def lookup_stock_in_blacklist(bl_data, code, stock_name=""):
         return {
             "loaded": False, "mode": "single", "base_date": "-", "filename": "",
             "sheet_name": "", "basis_label": "", "error": (bl_data or {}).get("error", ""),
+            "error_kind": (bl_data or {}).get("error_kind", ""),
             "in_50": False, "reasons_50": [], "details_50": [], "updated_date": "", "hold_50": False,
             "in_100": False, "reasons_100": [], "hold_100": False,
             "lock_key": "none", "lock_label": "미연동",
@@ -2814,10 +2864,17 @@ def render_blacklist_top_banner_html(bl_info, stock_name, stock_code, product_ty
     """화면 최상단에 조회 종목의 '블랙리스트_검색' + '권리락설정' 통합 현황을 반응형 카드로 렌더링"""
     if not bl_info.get("loaded"):
         err_note = bl_info.get("error") or "왼쪽 사이드바 [🚫 비공개 구글 시트 연동 (방법 A)]에서 서비스계정 키를 설정한 뒤 '🔄 구글 시트에서 지금 업데이트'를 눌러주세요."
+        # 키가 전달되어 인증을 시도한 오류까지 '미연동'으로 덮어 쓰지 않는다.
+        _ek = str(bl_info.get("error_kind") or "")
+        _empty_title = (
+            "🚫 스탁론 블랙리스트 · 권리락설정 구글 시트 연동 오류"
+            if _ek in ("sa_auth", "sa_parse")
+            else "🚫 스탁론 블랙리스트 · 권리락설정 구글 시트 미연동"
+        )
         return (
             '<div class="bl-panel bl-panel-empty">'
             '<div class="bl-header" style="margin-bottom:0;">'
-            '<div class="bl-title">🚫 스탁론 블랙리스트 · 권리락설정 구글 시트 미연동'
+            f'<div class="bl-title">{_empty_title}'
             f'<span class="bl-meta">{html.escape(str(err_note))}</span>'
             '</div>'
             '</div></div>'
@@ -3786,12 +3843,7 @@ def render_blacklist_explorer_tab(
         if bl_data.get("auth_email"):
             st.markdown("**👉 비공개 구글 시트 [공유] → '뷰어'로 추가할 서비스계정 이메일:**")
             st.code(bl_data["auth_email"], language=None)
-        st.info(
-            "**🔒 [방법 A] 비공개 구글 시트 연동 체크리스트 (외부 공개 불필요):**\n"
-            "1. 구글 시트 일반 액세스는 '제한됨' 그대로 두고, 우측 상단 [공유]에서 Google 서비스계정 이메일을 '뷰어'로 추가하세요.\n"
-            "2. Cloudtype 환경변수 `GOOGLE_SERVICE_ACCOUNT_B64`(권장) 또는 왼쪽 사이드바 [⚙️ 비공개 구글 시트 인증 설정 (방법 A)]에 키를 등록하세요.\n"
-            "3. Google Cloud 콘솔에서 `Google Sheets API`가 사용(ENABLE) 상태인지 확인한 뒤 아래 업데이트 버튼을 누르세요."
-        )
+        _render_gsheet_auth_status_hint(bl_data)
         if st.button("🔄 구글 시트에서 지금 업데이트", type="primary", key="bl_tab_retry_gsheet_btn"):
             with st.spinner("☁️ 비공개 구글 스프레드시트(블랙리스트_검색 + 권리락설정) 동기화 중..."):
                 load_active_blacklist(
@@ -4496,10 +4548,7 @@ def render_rights_lock_tab(
         if bl_data.get("auth_email"):
             st.markdown("**👉 비공개 구글 시트 [공유] → '뷰어'로 추가할 서비스계정 이메일:**")
             st.code(bl_data["auth_email"], language=None)
-        st.info(
-            "왼쪽 사이드바 [⚙️ 비공개 구글 시트 인증 설정 (방법 A)]에서 Google 서비스계정 키를 설정한 뒤 "
-            "[🔄 구글 시트에서 지금 업데이트]를 누르시면 `블랙리스트_검색`과 `권리락설정` 2개 시트가 함께 로드됩니다."
-        )
+        _render_gsheet_auth_status_hint(bl_data)
         return
 
     if not rt_bundle.get("loaded") or rt_bundle["df"].empty:
@@ -7649,7 +7698,7 @@ with st.sidebar:
     if not str(st.session_state.get("bl_gsheet_url_input") or "").strip():
         st.session_state["bl_gsheet_url_input"] = DEFAULT_BLACKLIST_SHEET_URL
 
-    _env_sa_check, _env_sa_src, _ = _resolve_google_service_account_info(st.session_state.get("bl_sa_json_input", ""))
+    _env_sa_check, _env_sa_src, _env_sa_err = _resolve_google_service_account_info(st.session_state.get("bl_sa_json_input", ""))
 
     with st.expander("⚙️ 비공개 구글 시트 인증 설정 (방법 A)", expanded=(_env_sa_check is None)):
         bl_sheet_url = st.text_input(
@@ -7668,11 +7717,20 @@ with st.sidebar:
             st.caption(f"🔐 **서비스계정 연결 준비됨** ({_env_sa_src})")
             st.code(_env_sa_check["client_email"], language=None)
             st.caption("↑ 구글 시트 [공유]에 이 이메일을 '뷰어'로 추가하면 `블랙리스트_검색` · `권리락설정` 2개 시트를 즉시 읽어옵니다.")
+        elif _env_sa_err:
+            st.warning(
+                f"⚠️ **서비스계정 값은 설정되어 있지만 해석하지 못했습니다** ({_env_sa_src})  \n"
+                f"사유: {_env_sa_err}  \n"
+                "키를 새로 등록할 필요는 없고, 전달된 값의 형식만 확인하면 됩니다. "
+                "`GOOGLE_SERVICE_ACCOUNT_B64`에는 서비스계정 JSON 파일을 Base64 인코딩한 문자열 전체가 들어가야 하며, "
+                "줄바꿈·공백이 섞여도 괜찮지만 중간이 잘리면 해석되지 않습니다. "
+                "값을 바로 시험하려면 아래 ③ 입력칸에 붙여넣어 보세요."
+            )
         else:
             st.caption(
                 "🔐 **[방법 A] 비공개 시트 영구 연동 (3단계):**  \n"
                 "① 구글 시트 [공유]에 서비스계정 이메일 '뷰어' 추가  \n"
-                "② Cloudtype 환경변수 `GOOGLE_SERVICE_ACCOUNT_B64` 등록  \n"
+                "② Cloudtype 앱 환경변수 `GOOGLE_SERVICE_ACCOUNT_B64` 등록 — GitHub Secrets에만 저장한 값은 `.github/workflows/deploy.yml`의 `options.env`에 함께 적어야 배포 시 앱으로 전달됩니다  \n"
                 "③ 아래 입력칸에 JSON/Base64 붙여넣기로 즉시 테스트 가능"
             )
 
