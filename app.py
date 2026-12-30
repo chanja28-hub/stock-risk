@@ -789,6 +789,8 @@ DEFAULT_BLACKLIST_SHEET_URL = str(
     )
 ).strip()
 DEFAULT_BLACKLIST_SHEET_NAME = str(get_secret_or_env("BLACKLIST_SHEET_NAME", "")).strip() or "블랙리스트_검색"
+# 100% 집중투자 상품 전용 블랙리스트 시트 (기본: '블랙리스트_검색(100%)' — 없으면 50% 시트만으로 안전 동작)
+DEFAULT_BLACKLIST_100_SHEET_NAME = str(get_secret_or_env("BLACKLIST_100_SHEET_NAME", "")).strip() or "블랙리스트_검색(100%)"
 DEFAULT_RIGHTS_SHEET_NAME = str(get_secret_or_env("RIGHTS_SHEET_NAME", "")).strip() or "권리락설정"
 
 # [2025.01 상장폐지 제도 개선방안] 2026~2029 연도별 시가총액·매출액 강화 기준 (단위: 억원)
@@ -1606,21 +1608,81 @@ def _format_base_date_dot(ymd_str):
     return str(ymd_str).replace("-", ".")
 
 
+def _classify_blacklist_sheet_key(sheet_name):
+    """시트명으로 블랙리스트 50%(일반) / 100%(집중) / 일반(generic) 탭 구분"""
+    n = str(sheet_name or "").strip()
+    low = n.lower()
+    if ("100" in n) or ("집중" in n):
+        return "100"
+    if ("50" in n) or ("일반" in n):
+        return "50"
+    if ("블랙리스트" in n) or ("blacklist" in low):
+        return "generic"
+    return ""
+
+
 def parse_blacklist_sheets_dict(sheets_dict, preferred_sheet=DEFAULT_BLACKLIST_SHEET_NAME, source_label="구글 스프레드시트 연동", sheet_url=""):
-    """시트 딕셔너리({sheet_name: rows})에서 블랙리스트 인덱스 구축 (단일 '블랙리스트_검색' 또는 2시트 '50%'/'100%' 자동 판별)"""
+    """시트 딕셔너리({sheet_name: rows})에서 블랙리스트 인덱스 구축
+    - '블랙리스트_검색(50%)' + '블랙리스트_검색(100%)' 두 시트가 함께 있으면 dual 모드로 둘 다 구축
+    - 100% 시트가 없거나 비어 있으면 기존처럼 단일(50%/generic) 시트만으로 안전하게 구축
+    """
     sheet_names = list((sheets_dict or {}).keys())
     if not sheet_names:
         raise ValueError("스프레드시트에서 읽을 수 있는 시트를 찾지 못했습니다.")
 
     pref_clean = str(preferred_sheet or "").strip()
+    kind_map = {s: _classify_blacklist_sheet_key(s) for s in sheet_names}
+
+    sh_100 = next((s for s in sheet_names if kind_map.get(s) == "100"), None)
+    sh_50 = next((s for s in sheet_names if kind_map.get(s) == "50"), None)
+    if sh_100 is not None and sh_50 is None:
+        # 100% 시트가 있으면 preferred 또는 generic(이름에 50/100이 없는) 시트를 50% 시트로 본다
+        if pref_clean and pref_clean in sheets_dict and pref_clean != sh_100:
+            sh_50 = pref_clean
+        else:
+            sh_50 = next((s for s in sheet_names if s != sh_100 and kind_map.get(s) == "generic"), None)
+    if sh_50 is not None and pref_clean in sheets_dict and kind_map.get(pref_clean) == "50" and pref_clean != sh_50:
+        sh_50 = pref_clean
+
+    if sh_100 is not None:
+        sh_50_use = sh_50 if (sh_50 and sh_50 != sh_100) else None
+        map_50, n2c_50, meta50 = _build_blacklist_sheet_index(sheets_dict.get(sh_50_use, [])) if sh_50_use else ({}, {}, {})
+        map_100, n2c_100, meta100 = _build_blacklist_sheet_index(sheets_dict.get(sh_100, []))
+        if map_50 or map_100:
+            raw_dt = meta50.get("meta_date") or meta100.get("meta_date")
+            base_date = _format_base_date_dot(raw_dt)
+            tot_u = len(set(map_50.keys()) | set(map_100.keys()))
+            sheet_txt = f"{sh_50_use or '-'} / {sh_100}"
+            return {
+                "loaded": True,
+                "mode": "dual",
+                "filename": f"구글시트 [{sheet_txt}]",
+                "sheet_name": sheet_txt,
+                "basis_label": meta50.get("meta_basis") or meta100.get("meta_basis") or "50%(일반) · 100%(집중) 구분 기준",
+                "sheet_url": sheet_url,
+                "base_date": base_date,
+                "source_label": source_label,
+                "sheet_50_name": sh_50_use or "-",
+                "sheet_100_name": sh_100,
+                "map_50": map_50,
+                "map_100": map_100,
+                "n2c_50": n2c_50,
+                "n2c_100": n2c_100,
+                "count_50": len(map_50),
+                "count_100": len(map_100),
+                "total_unique": tot_u,
+                "updated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "error": "",
+            }
+
     sh_single = None
-    if pref_clean and pref_clean in sheets_dict:
+    if pref_clean and pref_clean in sheets_dict and kind_map.get(pref_clean) != "100":
         sh_single = pref_clean
     else:
-        sh_single = next((s for s in sheet_names if "블랙리스트" in s or "blacklist" in s.lower()), None)
-
-    sh_50 = next((s for s in sheet_names if "50" in s or "일반" in s), None)
-    sh_100 = next((s for s in sheet_names if "100" in s or "집중" in s), None)
+        sh_single = (
+            next((s for s in sheet_names if kind_map.get(s) in ("generic", "50")), None)
+            or next((s for s in sheet_names if "블랙리스트" in s or "blacklist" in s.lower()), None)
+        )
 
     if sh_single is not None:
         m_main, n2c_main, meta = _build_blacklist_sheet_index(sheets_dict.get(sh_single, []))
@@ -1661,7 +1723,7 @@ def parse_blacklist_sheets_dict(sheets_dict, preferred_sheet=DEFAULT_BLACKLIST_S
                 "mode": "dual",
                 "filename": f"구글시트 [{sh_50 or '-'} / {sh_100 or '-'}]",
                 "sheet_name": f"{sh_50 or '-'} / {sh_100 or '-'}",
-                "basis_label": meta50.get("meta_basis") or "50%(일반) · 100%(집중) 구분 기준",
+                "basis_label": meta50.get("meta_basis") or meta100.get("meta_basis") or "50%(일반) · 100%(집중) 구분 기준",
                 "sheet_url": sheet_url,
                 "base_date": base_date,
                 "source_label": source_label,
@@ -2242,16 +2304,20 @@ def _fetch_google_sheet_via_service_account(
     canonical_url,
     sa_src_desc="",
     force_refresh=False,
+    blacklist_100_sheet=None,
 ):
     """
     [방법 A] Google 서비스계정 + Google Sheets API v4 REST 직접 호출
     - Drive API 불필요 (spreadsheets.readonly 단독 스코프 · 비공개/제한됨 시트 그대로 유지)
-    - '블랙리스트_검색' + '권리락설정' 2개 시트를 values:batchGet 1회 호출로 동시 수신!
+    - '블랙리스트_검색(50%)' + '블랙리스트_검색(100%)' + '권리락설정' 시트를 values:batchGet 1회 호출로 동시 수신!
     - 오류 발생 시 구글 서버 원본 JSON/메시지/사유(reason)를 누락 없이 보존
     """
     sa_email = sa_info.get("client_email", "")
     project_id = sa_info.get("project_id", "")
     bl_sh = str(target_sheet or DEFAULT_BLACKLIST_SHEET_NAME or "블랙리스트_검색").strip()
+    bl_100_sh = str(
+        blacklist_100_sheet if blacklist_100_sheet is not None else DEFAULT_BLACKLIST_100_SHEET_NAME
+    ).strip() or DEFAULT_BLACKLIST_100_SHEET_NAME
     rt_sh = str(rights_sheet or DEFAULT_RIGHTS_SHEET_NAME or "권리락설정").strip()
 
     try:
@@ -2270,7 +2336,7 @@ def _fetch_google_sheet_via_service_account(
                 "sa_src": sa_src_desc,
                 "project_id": project_id,
                 "sheet_id": sheet_id,
-                "ranges": [f"'{bl_sh}'!A:G", f"'{rt_sh}'!A:K"],
+                "ranges": [f"'{bl_sh}'!A:G", f"'{bl_100_sh}'!A:G", f"'{rt_sh}'!A:K"],
             },
         )
 
@@ -2360,29 +2426,45 @@ def _fetch_google_sheet_via_service_account(
             if any(str(x).strip() for x in r)
         ]
 
-    # [1차 Fast Path] '블랙리스트_검색'!A:G + '권리락설정'!A:K 단 1회 batchGet 동시 조회
+    # [1차 Fast Path] 50% 블랙리스트 + 100% 블랙리스트 + 권리락설정을 values:batchGet 단 1회 호출로 동시 조회
+    #   ※ 존재하지 않는 시트명이 1개라도 섞이면 batchGet 전체가 400을 내므로, 200이 아니면 아래 메타데이터 폴백으로 내려간다.
     batch_url = f"https://sheets.googleapis.com/v4/spreadsheets/{sheet_id}/values:batchGet"
-    req_range_strs = [f"'{bl_sh}'!A:G"]
+    spec1 = [("bl50", bl_sh, 7, f"'{bl_sh}'!A:G")]
+    if bl_100_sh and bl_100_sh not in (bl_sh, rt_sh):
+        spec1.append(("bl100", bl_100_sh, 7, f"'{bl_100_sh}'!A:G"))
     if rt_sh and rt_sh != bl_sh:
-        req_range_strs.append(f"'{rt_sh}'!A:K")
+        spec1.append(("rt", rt_sh, 11, f"'{rt_sh}'!A:K"))
+    req_range_strs = [sp[3] for sp in spec1]
     req_params = [("ranges", r_s) for r_s in req_range_strs] + [("valueRenderOption", "FORMATTED_VALUE")]
 
     r_batch = session.get(batch_url, params=req_params, headers=auth_hdrs, timeout=(4.0, 18.0))
     if r_batch.status_code == 200:
         v_ranges = (r_batch.json() or {}).get("valueRanges") or []
-        bl_rows = _pad_rows(v_ranges[0].get("values") or [], 7) if len(v_ranges) >= 1 else []
-        rt_rows = _pad_rows(v_ranges[1].get("values") or [], 11) if len(v_ranges) >= 2 else []
-        if bl_rows:
-            parsed = parse_blacklist_sheets_dict(
-                {bl_sh: bl_rows},
-                preferred_sheet=bl_sh,
-                source_label=f"비공개 구글시트(방법A · {sa_src_desc})",
-                sheet_url=canonical_url,
-            )
+        got1 = {"bl50": [], "bl100": [], "rt": []}
+        has_100_range = False
+        for (kind, _nm, w_cols, _rng), vr in zip(spec1, v_ranges):
+            got1[kind] = _pad_rows(vr.get("values") or [], w_cols)
+            if kind == "bl100":
+                has_100_range = True
+        bl_dict_1 = {}
+        if got1["bl50"]:
+            bl_dict_1[bl_sh] = got1["bl50"]
+        if has_100_range:
+            bl_dict_1[bl_100_sh] = got1["bl100"]
+        if bl_dict_1 and any(bl_dict_1.values()):
+            try:
+                parsed = parse_blacklist_sheets_dict(
+                    bl_dict_1,
+                    preferred_sheet=bl_sh,
+                    source_label=f"비공개 구글시트(방법A · {sa_src_desc})",
+                    sheet_url=canonical_url,
+                )
+            except ValueError:
+                parsed = {}
             if parsed.get("loaded"):
                 parsed["auth_email"] = sa_email
                 parsed["error_diag"] = {}
-                parsed["rights"] = parse_rights_lock_rows(rt_rows, sheet_name=rt_sh)
+                parsed["rights"] = parse_rights_lock_rows(got1["rt"], sheet_name=rt_sh)
                 return parsed
     elif r_batch.status_code in (401, 403, 404):
         _raise_api_err(r_batch, endpoint_label="sheets.v4.values:batchGet (1차)", req_ranges_list=req_range_strs)
@@ -2405,16 +2487,44 @@ def _fetch_google_sheet_via_service_account(
     titles = [t for t in titles if t]
 
     matched_rt = next((t for t in titles if t == rt_sh), None) or next((t for t in titles if "권리락" in t), None)
-    bl_cands = [
+    bl_titles = [
         t for t in titles
-        if t != matched_rt and (
-            (bl_sh and bl_sh in t) or ("블랙리스트" in t) or ("blacklist" in t.lower()) or ("50" in t) or ("100" in t)
-        )
+        if t != matched_rt
+        and ("블랙리스트" in t or "blacklist" in t.lower())
+        and _classify_blacklist_sheet_key(t) in ("100", "50", "generic")
     ]
-    if not bl_cands:
-        bl_cands = [t for t in titles if t != matched_rt][:3]
+    if not bl_titles:
+        bl_titles = [
+            t for t in titles
+            if t != matched_rt and _classify_blacklist_sheet_key(t) in ("100", "50")
+        ]
+    if not bl_titles:
+        bl_titles = [t for t in titles if t != matched_rt and (bl_sh in t or bl_100_sh in t)]
+    if not bl_titles:
+        bl_titles = [t for t in titles if t != matched_rt][:3]
 
-    fetch_spec = [(t, 7, f"'{t}'!A:G", "bl") for t in bl_cands]
+    def _pick_title(pref, kind):
+        if pref and pref in bl_titles:
+            pk = _classify_blacklist_sheet_key(pref)
+            if pk == kind or (kind == "50" and pk in ("50", "generic")):
+                return pref
+        return next((t for t in bl_titles if _classify_blacklist_sheet_key(t) == kind), None)
+
+    t100 = _pick_title(bl_100_sh, "100")
+    t50 = _pick_title(bl_sh, "50")
+    if t50 is None and t100 is not None:
+        t50 = next((t for t in bl_titles if t != t100), None)
+    if t50 is None and t100 is None:
+        t50 = bl_titles[0] if bl_titles else None
+    bl_cands = []
+    for t in (t50, t100):
+        if t and t not in bl_cands:
+            bl_cands.append(t)
+    for t in bl_titles:
+        if t not in bl_cands:
+            bl_cands.append(t)
+
+    fetch_spec = [(t, 7, f"'{t}'!A:G", "bl") for t in bl_cands[:4]]
     if matched_rt:
         fetch_spec.append((matched_rt, 11, f"'{matched_rt}'!A:K", "rt"))
 
@@ -2435,10 +2545,11 @@ def _fetch_google_sheet_via_service_account(
         rows_got = _pad_rows(vr.get("values") or [], w_cols)
         if kind == "rt":
             rt_rows_got = rows_got
-        elif rows_got:
+        elif rows_got or _classify_blacklist_sheet_key(t_nm) == "100":
+            # 100% 시트가 존재하지만 비어 있는 경우에도 키를 남겨 dual(50%+100%) 모드로 표시한다
             bl_sheets_dict[t_nm] = rows_got
 
-    if not bl_sheets_dict:
+    if not bl_sheets_dict or not any(bl_sheets_dict.values()):
         raise RuntimeError(f"구글 시트({', '.join(bl_cands)})에서 블랙리스트 데이터를 찾지 못했습니다.")
 
     parsed = parse_blacklist_sheets_dict(
@@ -2459,13 +2570,17 @@ def _fetch_blacklist_from_google_sheet_raw(
     rights_sheet=DEFAULT_RIGHTS_SHEET_NAME,
     sa_json_override="",
     force_refresh=False,
+    blacklist_100_sheet=None,
 ):
     """
-    구글 스프레드시트 2개 시트('블랙리스트_검색' + '권리락설정') 실시간 조회:
+    구글 스프레드시트 시트('블랙리스트_검색(50%)' + '블랙리스트_검색(100%)' + '권리락설정') 실시간 조회:
     - [1순위 · 방법 A] Google 서비스계정 + Google Sheets API v4 values:batchGet (시트 '제한됨' 상태 그대로 유지)
     - [2순위 폴백] 서비스계정 미설정 시 공개 링크 조회 시도 -> 비공개 감지 시 방법 A 설정 안내
     """
     rt_sh_use = str(rights_sheet or DEFAULT_RIGHTS_SHEET_NAME or "권리락설정").strip()
+    bl_100_use = str(
+        blacklist_100_sheet if blacklist_100_sheet is not None else DEFAULT_BLACKLIST_100_SHEET_NAME
+    ).strip() or DEFAULT_BLACKLIST_100_SHEET_NAME
     empty_err = {
         "loaded": False, "mode": "single", "filename": "", "sheet_name": preferred_sheet or "-",
         "basis_label": "", "sheet_url": str(sheet_url_or_id or "").strip(),
@@ -2508,6 +2623,7 @@ def _fetch_blacklist_from_google_sheet_raw(
                 canonical_url,
                 sa_src_desc=sa_src_desc,
                 force_refresh=force_refresh,
+                blacklist_100_sheet=bl_100_use,
             )
         except GoogleSheetsAPIError as gse:
             empty_err["error"] = _redact_gsheet_secret_text(gse.user_message)
@@ -2528,7 +2644,7 @@ def _fetch_blacklist_from_google_sheet_raw(
                 "sa_src": sa_src_desc,
                 "project_id": sa_info.get("project_id", ""),
                 "sheet_id": sheet_id,
-                "ranges": [f"'{target_sheet}'!A:G", f"'{rt_sh_use}'!A:K"],
+                "ranges": [f"'{target_sheet}'!A:G", f"'{bl_100_use}'!A:G", f"'{rt_sh_use}'!A:K"],
             }
             return empty_err
 
@@ -2547,12 +2663,27 @@ def _fetch_blacklist_from_google_sheet_raw(
                 or (len(rows_csv) > 0 and re.fullmatch(r"'?[0-9][0-9A-Za-z]{5}", str(rows_csv[0][0]).strip()))
             )
             if looks_like_target:
-                parsed = parse_blacklist_sheets_dict(
-                    {target_sheet: rows_csv},
-                    preferred_sheet=target_sheet,
-                    source_label="구글 시트 실시간 연동",
-                    sheet_url=canonical_url,
-                )
+                bl_csv_dict = {target_sheet: rows_csv}
+                # 100% 블랙리스트 시트도 같은 공개 CSV 경로로 함께 시도 (없거나 실패해도 50%·권리락 로딩은 그대로 진행)
+                if bl_100_use and bl_100_use != target_sheet:
+                    try:
+                        gviz_bl100 = f"https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv&sheet={urllib.parse.quote(bl_100_use)}"
+                        r_csv100 = session.get(gviz_bl100, headers=PC_HEADERS, timeout=(4.0, 14.0), allow_redirects=True)
+                        if r_csv100.status_code == 200 and not _is_google_login_or_error_html(r_csv100.content):
+                            rows_csv100 = _parse_csv_text_to_rows(r_csv100.content.decode("utf-8-sig", errors="replace"), max_cols=7)
+                            if rows_csv100:
+                                bl_csv_dict[bl_100_use] = rows_csv100
+                    except Exception:
+                        pass
+                try:
+                    parsed = parse_blacklist_sheets_dict(
+                        bl_csv_dict,
+                        preferred_sheet=target_sheet,
+                        source_label="구글 시트 실시간 연동",
+                        sheet_url=canonical_url,
+                    )
+                except ValueError:
+                    parsed = {}
                 if parsed.get("loaded"):
                     rt_bundle = _empty_rights_bundle(rt_sh_use)
                     try:
@@ -2620,17 +2751,21 @@ def load_active_blacklist(
     rights_sheet=None,
     force_refresh=False,
     sa_json_override="",
+    blacklist_100_sheet=None,
 ):
-    """비공개 구글 스프레드시트에서 '블랙리스트_검색' + '권리락설정' 2개 시트 동시 로드 (10분 캐시 · 업데이트 버튼 즉시 갱신)"""
+    """비공개 구글 스프레드시트에서 '블랙리스트_검색(50%)' + '블랙리스트_검색(100%)' + '권리락설정' 시트 동시 로드 (10분 캐시 · 업데이트 버튼 즉시 갱신)"""
     url_use = str(sheet_url if sheet_url is not None else DEFAULT_BLACKLIST_SHEET_URL).strip()
     sh_use = str(preferred_sheet if preferred_sheet is not None else DEFAULT_BLACKLIST_SHEET_NAME).strip() or "블랙리스트_검색"
+    sh100_use = str(
+        blacklist_100_sheet if blacklist_100_sheet is not None else DEFAULT_BLACKLIST_100_SHEET_NAME
+    ).strip() or DEFAULT_BLACKLIST_100_SHEET_NAME
     rt_use = str(rights_sheet if rights_sheet is not None else DEFAULT_RIGHTS_SHEET_NAME).strip() or "권리락설정"
     sa_ov = str(sa_json_override or "").strip()
 
     auth_sig = hashlib.sha256(
         f"{hashlib.sha256(sa_ov.encode('utf-8')).hexdigest()}|{bool(get_secret_or_env('GOOGLE_SERVICE_ACCOUNT_B64',''))}|{bool(get_secret_or_env('GOOGLE_SERVICE_ACCOUNT_JSON',''))}|{bool(get_secret_or_env('GOOGLE_SA_CLIENT_EMAIL',''))}".encode("utf-8")
     ).hexdigest()[:12]
-    cache_key = ("bl_gsheet_v46", _extract_google_sheet_id(url_use) or url_use, sh_use, rt_use, auth_sig)
+    cache_key = ("bl_gsheet_v47", _extract_google_sheet_id(url_use) or url_use, sh_use, sh100_use, rt_use, auth_sig)
 
     if not force_refresh:
         hit, cached = ttl_cache_get(cache_key, ttl_sec=600)
@@ -2648,6 +2783,7 @@ def load_active_blacklist(
         rights_sheet=rt_use,
         sa_json_override=sa_ov,
         force_refresh=force_refresh,
+        blacklist_100_sheet=sh100_use,
     )
     if parsed.get("loaded") or parsed.get("error_kind"):
         ttl_cache_set(cache_key, parsed, max_entries=160)
@@ -2691,6 +2827,14 @@ def _classify_reason_group(reason):
     return "⚡ 기타 조건 자동락"
 
 
+def _reason_groups_brief(reasons_iter):
+    """제한사유 목록 -> 사유그룹 라벨 문자열(이모지 제거) — 없으면 '-'"""
+    groups = list(dict.fromkeys([
+        _classify_reason_group(rs) for rs in (reasons_iter or []) if str(rs).strip()
+    ]))
+    return ", ".join([g.split(" ", 1)[-1] for g in groups]) if groups else "-"
+
+
 def lookup_stock_in_blacklist(bl_data, code, stock_name=""):
     """조회 종목의 '블랙리스트_검색' + '권리락설정' 2개 시트 통합 등재 현황 조회"""
     if not bl_data or not bl_data.get("loaded"):
@@ -2699,7 +2843,8 @@ def lookup_stock_in_blacklist(bl_data, code, stock_name=""):
             "sheet_name": "", "basis_label": "", "error": (bl_data or {}).get("error", ""),
             "error_kind": (bl_data or {}).get("error_kind", ""),
             "in_50": False, "reasons_50": [], "details_50": [], "updated_date": "", "hold_50": False,
-            "in_100": False, "reasons_100": [], "hold_100": False,
+            "in_100": False, "reasons_100": [], "details_100": [], "updated_date_100": "", "hold_100": False,
+            "sheet_50_name": "-", "sheet_100_name": "-",
             "lock_key": "none", "lock_label": "미연동",
             "has_manual": False, "has_auto": False,
             "status_key": "unloaded", "short_label": "구글 시트 미연동",
@@ -2741,6 +2886,8 @@ def lookup_stock_in_blacklist(bl_data, code, stock_name=""):
     d50 = list(rec50.get("details") or []) if in_50 else []
     upd_dt = str(rec50.get("updated_date") or "") if in_50 else ""
     r100 = list(rec100["reasons"]) if in_100 else []
+    d100 = list(rec100.get("details") or []) if in_100 else []
+    upd_dt100 = str(rec100.get("updated_date") or "") if in_100 else ""
     h50 = bool(rec50.get("hold_blocked")) if in_50 else False
     h100 = bool(rec100.get("hold_blocked")) if in_100 else False
 
@@ -2798,7 +2945,11 @@ def lookup_stock_in_blacklist(bl_data, code, stock_name=""):
         "hold_50": h50,
         "in_100": in_100,
         "reasons_100": r100,
+        "details_100": d100,
+        "updated_date_100": upd_dt100,
         "hold_100": h100,
+        "sheet_50_name": bl_data.get("sheet_50_name", "-"),
+        "sheet_100_name": bl_data.get("sheet_100_name", "-"),
         "lock_key": lock_key,
         "lock_label": lock_label,
         "has_manual": has_manual,
@@ -2918,7 +3069,7 @@ def render_blacklist_top_banner_html(bl_info, stock_name, stock_code, product_ty
         basis_txt = bl_info.get("basis_label") or f"{bl_info.get('sheet_name', '블랙리스트_검색')} 기준"
         meta_txt = (
             f"기준일 {bl_info['base_date']} · {bl_info['filename']} · {basis_txt} "
-            f"(총 {bl_info['total_unique']:,}종목 · {bl_info['source_label']})"
+            f"(50% {bl_info.get('count_50', bl_info['total_unique']):,}종목 / 100% 0종목(시트 미확인) · {bl_info['source_label']})"
         )
         st_lbl = (
             f'<span class="pill-red" style="font-size:0.74rem; padding:2px 8px;">⛔ 매수·보유불가 ({len(bl_info["reasons_50"])}건)</span>'
@@ -3322,7 +3473,7 @@ def build_blacklist_explorer_bundle(bl_data):
         }
 
     cache_key = (
-        "bl_explorer_bundle_v43",
+        "bl_explorer_bundle_v44",
         mode,
         bl_data.get("sheet_name", ""),
         bl_data.get("base_date", ""),
@@ -3373,12 +3524,16 @@ def build_blacklist_explorer_bundle(bl_data):
         d50 = list(r50.get("details") or []) if in50 else []
         upd_dt = str(r50.get("updated_date") or "") if in50 else ""
         l100 = list(r100["reasons"]) if in100 else []
+        d100 = list(r100.get("details") or []) if in100 else []
+        upd_dt100 = str(r100.get("updated_date") or "") if in100 else ""
         union_r = list(dict.fromkeys(l50 + l100))
         rset = frozenset(union_r)
         r50_set = frozenset(l50)
         r100_set = frozenset(l100)
 
         lock_key, lock_label, has_manual, has_auto = _classify_lock_type(union_r)
+        lk50, ll50, hm50, ha50 = _classify_lock_type(l50)
+        lk100, ll100, hm100, ha100 = _classify_lock_type(l100)
         if lock_key == "manual_only":
             manual_only_cnt += 1
         elif lock_key == "auto_only":
@@ -3390,6 +3545,8 @@ def build_blacklist_explorer_bundle(bl_data):
         reason_groups_str = ", ".join([g.split(" ", 1)[-1] for g in reason_groups]) if reason_groups else "-"
 
         hold = (bool(r50.get("hold_blocked")) if in50 else False) or (bool(r100.get("hold_blocked")) if in100 else False)
+        hold50 = bool(r50.get("hold_blocked")) if in50 else False
+        hold100 = bool(r100.get("hold_blocked")) if in100 else False
         if hold:
             hold_cnt += 1
 
@@ -3410,6 +3567,9 @@ def build_blacklist_explorer_bundle(bl_data):
         s100 = ", ".join(l100) if l100 else "-"
         s_all = ", ".join(union_r) if union_r else "-"
         s_det = " / ".join(d50) if d50 else "-"
+        s_det100 = " / ".join(d100) if d100 else "-"
+        rg50 = _reason_groups_brief(l50)
+        rg100 = _reason_groups_brief(l100)
 
         rows.append({
             "종목코드": c,
@@ -3428,10 +3588,28 @@ def build_blacklist_explorer_bundle(bl_data):
             "_in_50": in50,
             "_in_100": in100,
             "_hold_blocked": hold,
+            "_hold_50": hold50,
+            "_hold_100": hold100,
             "_is_non_stock": is_non_st,
             "_lock_key": lock_key,
             "_has_manual": has_manual,
             "_has_auto": has_auto,
+            "_lock_key_50": lk50,
+            "_lock_label_50": ll50,
+            "_has_manual_50": hm50,
+            "_has_auto_50": ha50,
+            "_lock_key_100": lk100,
+            "_lock_label_100": ll100,
+            "_has_manual_100": hm100,
+            "_has_auto_100": ha100,
+            "_details_50": s_det,
+            "_details_100": s_det100,
+            "_upd_50": upd_dt,
+            "_upd_100": upd_dt100,
+            "_rg_50": rg50,
+            "_rg_100": rg100,
+            "_blob_50": f"{c} {nm} {ll50} {rg50} {s50} {s_det} {upd_dt}".upper(),
+            "_blob_100": f"{c} {nm} {ll100} {rg100} {s100} {s_det100} {upd_dt100}".upper(),
             "_reasons_set": rset,
             "_r50_set": r50_set,
             "_r100_set": r100_set,
@@ -3569,16 +3747,89 @@ def build_filtered_reason_summary(filtered_df, mode="single"):
     ])
 
 
-def export_blacklist_excel_bytes(filtered_df, bl_data, filter_summary_text, include_quotes=False, quotes_fetched_at=""):
+def build_blacklist_scope_view(full_df, scope):
+    """dual 모드 번들에서 50%/100% 단일 시트 전용 뷰를 만든다(단일 시트와 같은 컬럼·의미).
+    scope: '50' | '100' | 'all' ('all'이면 원본 그대로 반환)
+    """
+    if scope not in ("50", "100"):
+        return full_df
+    in_col = "_in_50" if scope == "50" else "_in_100"
+    if full_df is None or full_df.empty or in_col not in full_df.columns:
+        return full_df.iloc[0:0].copy() if full_df is not None else pd.DataFrame()
+    sub = full_df[full_df[in_col]].reset_index(drop=True).copy()
+    if sub.empty:
+        return sub
+    rset_col = "_r50_set" if scope == "50" else "_r100_set"
+    reason_col = "50%(일반) 사유" if scope == "50" else "100%(집중) 사유"
+    sub["_reasons_set"] = sub[rset_col]
+    sub["_lock_key"] = sub[f"_lock_key_{scope}"]
+    sub["_lock_label"] = sub[f"_lock_label_{scope}"]
+    sub["_has_manual"] = sub[f"_has_manual_{scope}"]
+    sub["_has_auto"] = sub[f"_has_auto_{scope}"]
+    sub["_hold_blocked"] = sub[f"_hold_{scope}"]
+    sub["락구분"] = sub[f"_lock_label_{scope}"]
+    sub["제한유형"] = sub[f"_hold_{scope}"].map(lambda h: "⛔ 매수·보유불가" if h else "🚫 매수불가")
+    sub["제한사유수"] = sub["_reasons_set"].apply(len)
+    sub["사유그룹"] = sub[f"_rg_{scope}"]
+    sub["코드내용(제한구분)"] = sub[reason_col]
+    sub["상세사유"] = sub[f"_details_{scope}"]
+    sub["업데이트날짜"] = sub[f"_upd_{scope}"].replace("", "-")
+    sub["_search_blob"] = sub[f"_blob_{scope}"]
+    return sub
+
+
+def summarize_blacklist_df(df):
+    """필터/스코프된 블랙리스트 DataFrame의 KPI 통계 재계산"""
+    stats = {
+        "total_unique": 0, "both_cnt": 0, "only_50_cnt": 0, "only_100_cnt": 0,
+        "hold_cnt": 0, "stock_only_cnt": 0,
+        "manual_only_cnt": 0, "auto_only_cnt": 0, "both_lock_cnt": 0,
+    }
+    if df is None or df.empty:
+        return stats
+    stats["total_unique"] = int(len(df))
+    stats["hold_cnt"] = int(df["_hold_blocked"].sum())
+    stats["stock_only_cnt"] = int((~df["_is_non_stock"]).sum())
+    stats["manual_only_cnt"] = int((df["_lock_key"] == "manual_only").sum())
+    stats["auto_only_cnt"] = int((df["_lock_key"] == "auto_only").sum())
+    stats["both_lock_cnt"] = int((df["_lock_key"] == "both_lock").sum())
+    stats["both_cnt"] = int((df["_in_50"] & df["_in_100"]).sum())
+    stats["only_50_cnt"] = int((df["_in_50"] & (~df["_in_100"])).sum())
+    stats["only_100_cnt"] = int(((~df["_in_50"]) & df["_in_100"]).sum())
+    return stats
+
+
+def build_blacklist_reason_options(df):
+    """DataFrame의 _reasons_set 기준 사유별 (제한사유, 종목수) 목록"""
+    counts = {}
+    if df is None or df.empty or "_reasons_set" not in df.columns:
+        return []
+    for rs_set in df["_reasons_set"]:
+        for rs in rs_set:
+            counts[rs] = counts.get(rs, 0) + 1
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+def export_blacklist_excel_bytes(
+    filtered_df,
+    bl_data,
+    filter_summary_text,
+    include_quotes=False,
+    quotes_fetched_at="",
+    scope_mode="all",
+):
     """
     필터링된 블랙리스트 종목표(네이버 실시간 시세 선택 포함) + 락분류/사유별 집계요약을
     서식 적용된 .xlsx 바이트로 생성 (openpyxl 미설치 시 UTF-8-SIG CSV 폴백)
     """
     mode = bl_data.get("mode", "single")
+    scoped_single = (mode == "dual" and scope_mode in ("50", "100"))
+    agg_mode = "single" if (mode == "single" or scoped_single) else "dual"
     quote_cols = ["시장구분", "현재가(원)", "등락률(%)", "시가총액(억원)", "거래량(주)", "거래대금(억원)"]
     has_q = bool(include_quotes) and all(c in filtered_df.columns for c in quote_cols)
 
-    if mode == "single":
+    if mode == "single" or scoped_single:
+        # 시트별(50%/100%) 단일 뷰와 동일한 표 구성 — scoped 뷰는 코드내용·상세사유·업데이트날짜가 해당 시트 값으로 재세팅됨
         base_tail = ["락구분", "제한유형", "제한사유수", "사유그룹", "코드내용(제한구분)", "상세사유", "업데이트날짜"]
     else:
         base_tail = ["등재상품구분", "락구분", "제한유형", "제한사유수", "사유그룹", "50%(일반) 사유", "100%(집중) 사유", "통합제한사유"]
@@ -3586,15 +3837,16 @@ def export_blacklist_excel_bytes(filtered_df, bl_data, filter_summary_text, incl
     export_cols = (["종목코드", "종목명"] + (quote_cols if has_q else []) + base_tail)
 
     clean_df = filtered_df[export_cols].copy() if not filtered_df.empty else pd.DataFrame(columns=export_cols)
-    lock_sum_df = build_filtered_lock_summary(filtered_df, mode=mode)
-    reason_sum_df = build_filtered_reason_summary(filtered_df, mode=mode)
+    lock_sum_df = build_filtered_lock_summary(filtered_df, mode=agg_mode)
+    reason_sum_df = build_filtered_reason_summary(filtered_df, mode=agg_mode)
 
     sig_codes = ""
     if not clean_df.empty:
         sig_codes = f"{clean_df['종목코드'].iloc[0]}|{clean_df['종목코드'].iloc[-1]}|{len(clean_df)}"
     cache_key = (
-        "bl_xlsx_export_v43",
+        "bl_xlsx_export_v44",
         mode,
+        scope_mode,
         bl_data.get("sheet_name", ""),
         bl_data.get("base_date", ""),
         filter_summary_text,
@@ -3732,7 +3984,7 @@ def export_blacklist_excel_bytes(filtered_df, bl_data, filter_summary_text, incl
 
         ws2 = wb.create_sheet("사유별_집계요약")
         ws2.views.sheetView[0].showGridLines = True
-        s2_cols = 4 if mode == "single" else 6
+        s2_cols = 4 if agg_mode == "single" else 6
         ws2.merge_cells(f"A1:{get_column_letter(s2_cols)}1")
         ws2["A1"] = f"블랙리스트 락 분류 · 사유별 종목 집계 ({bl_data.get('base_date', '-')} 기준 · 검색결과 {len(clean_df):,}종목)"
         ws2["A1"].font = Font(name=font_name, size=12, bold=True, color="FFFFFF")
@@ -3801,7 +4053,7 @@ def export_blacklist_excel_bytes(filtered_df, bl_data, filter_summary_text, incl
                     cell.number_format = "#,##0"
             cur_r += 1
 
-        s2_widths = {1: 28, 2: 40, 3: 17, 4: 15} if mode == "single" else {1: 28, 2: 40, 3: 17, 4: 17, 5: 17, 6: 12}
+        s2_widths = {1: 28, 2: 40, 3: 17, 4: 15} if agg_mode == "single" else {1: 28, 2: 40, 3: 17, 4: 17, 5: 17, 6: 12}
         for ci, w in s2_widths.items():
             ws2.column_dimensions[get_column_letter(ci)].width = w
 
@@ -3835,6 +4087,7 @@ def render_blacklist_explorer_tab(
     sheet_name=DEFAULT_BLACKLIST_SHEET_NAME,
     rights_sheet=DEFAULT_RIGHTS_SHEET_NAME,
     sa_json_override="",
+    blacklist_100_sheet=None,
 ):
     """'🚫 블랙리스트 전체 조회' 전용 탭 렌더링 (비공개 구글 시트 방법 A · 수동락/자동락 분류 · 네이버 시세 엑셀 내보내기)"""
     if not bl_data or not bl_data.get("loaded"):
@@ -3845,22 +4098,24 @@ def render_blacklist_explorer_tab(
             st.code(bl_data["auth_email"], language=None)
         _render_gsheet_auth_status_hint(bl_data)
         if st.button("🔄 구글 시트에서 지금 업데이트", type="primary", key="bl_tab_retry_gsheet_btn"):
-            with st.spinner("☁️ 비공개 구글 스프레드시트(블랙리스트_검색 + 권리락설정) 동기화 중..."):
+            with st.spinner("☁️ 비공개 구글 스프레드시트(블랙리스트_검색(50%) + 100% + 권리락설정) 동기화 중..."):
                 load_active_blacklist(
                     sheet_url=sheet_url,
                     preferred_sheet=sheet_name,
                     rights_sheet=rights_sheet,
                     force_refresh=True,
                     sa_json_override=sa_json_override,
+                    blacklist_100_sheet=blacklist_100_sheet,
                 )
             st.rerun()
         return
 
     mode = bl_data.get("mode", "single")
     bundle = build_blacklist_explorer_bundle(bl_data)
-    full_df = bundle["df"]
-    stats = bundle["stats"]
-    reason_options = bundle["reason_options"]
+    base_df = bundle["df"]
+    base_stats = bundle["stats"]
+    sh50_nm = str(bl_data.get("sheet_50_name") or bl_data.get("sheet_name") or "블랙리스트_검색(50%)")
+    sh100_nm = str(bl_data.get("sheet_100_name") or "블랙리스트_검색(100%)")
 
     hdr_c1, hdr_c2 = st.columns([3.7, 1.3])
     basis_suffix = f" · {bl_data.get('basis_label')}" if bl_data.get("basis_label") else ""
@@ -3877,20 +4132,65 @@ def render_blacklist_explorer_tab(
                 rights_sheet=rights_sheet,
                 force_refresh=True,
                 sa_json_override=sa_json_override,
+                blacklist_100_sheet=blacklist_100_sheet,
             )
             if refreshed.get("loaded"):
                 try:
-                    st.toast(
-                        f"✅ 구글 시트 업데이트 완료: {refreshed['base_date']} (총 {refreshed['total_unique']:,}종목)",
-                        icon="✅",
-                    )
+                    if refreshed.get("mode") == "dual":
+                        toast_msg = (
+                            f"✅ 구글 시트 업데이트 완료: {refreshed['base_date']} "
+                            f"(50% {refreshed.get('count_50', 0):,} / 100% {refreshed.get('count_100', 0):,}종목)"
+                        )
+                    else:
+                        toast_msg = f"✅ 구글 시트 업데이트 완료: {refreshed['base_date']} (총 {refreshed['total_unique']:,}종목)"
+                    st.toast(toast_msg, icon="✅")
                 except Exception:
                     pass
         st.rerun()
 
+    # [50% / 100% 시트 전환] dual 모드(두 시트를 모두 불러온 경우)일 때 상단 라디오로 같은 카드·필터·표 UI를 시트별로 조회
+    scope_mode = "all"
+    if mode == "dual":
+        scope_opts = ["all", "50", "100"]
+
+        def _fmt_scope_choice(v):
+            if v == "50":
+                return f"{sh50_nm} ({bl_data.get('count_50', 0):,}종목)"
+            if v == "100":
+                return f"{sh100_nm} ({bl_data.get('count_100', 0):,}종목)"
+            return f"전체 (50%+100%) ({base_stats['total_unique']:,}종목)"
+
+        st.session_state.setdefault("bl_exp_sheet_scope", "all")
+        if st.session_state.get("bl_exp_sheet_scope") not in scope_opts:
+            st.session_state["bl_exp_sheet_scope"] = "all"
+        scope_mode = st.radio(
+            "조회할 블랙리스트 시트 선택 (50% 일반상품 / 100% 집중투자 상품)",
+            scope_opts,
+            format_func=_fmt_scope_choice,
+            horizontal=True,
+            key="bl_exp_sheet_scope",
+        )
+
+    if scope_mode in ("50", "100"):
+        full_df = build_blacklist_scope_view(base_df, scope_mode)
+        stats = summarize_blacklist_df(full_df)
+        reason_options = build_blacklist_reason_options(full_df)
+        summary_mode = "single"
+        bundle_lock_summary_df = build_filtered_lock_summary(full_df, mode="single") if not full_df.empty else pd.DataFrame(columns=["락 분류", "고유종목수", "비중(%)"])
+        bundle_reason_summary_df = build_filtered_reason_summary(full_df, mode="single") if not full_df.empty else pd.DataFrame(columns=["사유그룹", "제한사유", "전체 고유종목수", "비중(%)"])
+        scope_title = f"{sh50_nm if scope_mode == '50' else sh100_nm} 등재 종목"
+    else:
+        full_df = base_df
+        stats = base_stats
+        reason_options = bundle["reason_options"]
+        summary_mode = mode
+        bundle_lock_summary_df = bundle["lock_summary_df"]
+        bundle_reason_summary_df = bundle["reason_summary_df"]
+        scope_title = "전체 고유 등재 종목"
+
     bl_kpi_cards = [
         {
-            "label": "전체 고유 등재 종목",
+            "label": scope_title,
             "value": f"{stats['total_unique']:,}종목",
             "sub": f"개별주식 {stats['stock_only_cnt']:,} / ETF·스팩 {stats['total_unique'] - stats['stock_only_cnt']:,}",
         },
@@ -3918,7 +4218,7 @@ def render_blacklist_explorer_tab(
             "sub": (
                 f"동기화 {bl_data.get('updated_at', '-')[-8:]}"
                 if mode == "single"
-                else f"50% {bl_data['count_50']:,} / 100% {bl_data['count_100']:,}"
+                else f"전체 시트 50% {bl_data['count_50']:,} / 100% {bl_data['count_100']:,}"
             ),
             "accent": "reject" if stats["hold_cnt"] > 0 else "",
         },
@@ -3987,7 +4287,7 @@ def render_blacklist_explorer_tab(
         on_click=_apply_bl_preset, args=("전체 (50%+100%)", "전체 (수동락+자동락)", "전체", _find_labels(["투자환기", "투자경고", "투자위험", "단기과열"]), ""),
     )
 
-    if mode == "single":
+    if mode == "single" or scope_mode in ("50", "100"):
         prod_filter = "전체 (50%+100%)"
         f_r1_c1, f_r1_c2, f_r1_c3 = st.columns([1.45, 1.25, 1.8])
         lock_filter = f_r1_c1.selectbox(
@@ -4069,7 +4369,7 @@ def render_blacklist_explorer_tab(
 
     mask = pd.Series(True, index=full_df.index)
 
-    if mode == "dual":
+    if mode == "dual" and scope_mode == "all":
         if prod_filter == "50% 일반상품 등재":
             mask &= full_df["_in_50"]
         elif prod_filter == "100% 집중상품 등재":
@@ -4153,8 +4453,13 @@ def render_blacklist_explorer_tab(
     else:
         q_c3.caption("💡 버튼을 누르면 코스피·코스닥·ETF·ETN 현재가·시가총액을 2~3초 만에 일괄 병합해 엑셀에 포함합니다.")
 
-    filter_desc_parts = [f"시트:{bl_data.get('sheet_name', '-')}"]
-    if mode == "dual":
+    if scope_mode == "50":
+        filter_desc_parts = [f"시트:{sh50_nm}"]
+    elif scope_mode == "100":
+        filter_desc_parts = [f"시트:{sh100_nm}"]
+    else:
+        filter_desc_parts = [f"시트:{bl_data.get('sheet_name', '-')}"]
+    if mode == "dual" and scope_mode == "all":
         filter_desc_parts.append(f"상품:{prod_filter}")
     if lock_filter != "전체 (수동락+자동락)":
         filter_desc_parts.append(f"락분류:{lock_filter}")
@@ -4183,6 +4488,7 @@ def render_blacklist_explorer_tab(
     xlsx_bytes, exp_ext, exp_mime = export_blacklist_excel_bytes(
         filtered_df, bl_data, filter_summary_text,
         include_quotes=quotes_attached, quotes_fetched_at=quotes_fetched_at,
+        scope_mode=scope_mode,
     )
     res_c2.download_button(
         label=f"📥 엑셀(.{exp_ext}) 내보내기 ({len(filtered_df):,}건)",
@@ -4196,7 +4502,7 @@ def render_blacklist_explorer_tab(
     )
 
     quote_cols = ["시장구분", "현재가(원)", "등락률(%)", "시가총액(억원)", "거래량(주)", "거래대금(억원)"]
-    if mode == "single":
+    if mode == "single" or scope_mode in ("50", "100"):
         tail_cols = ["락구분", "제한유형", "제한사유수", "사유그룹", "코드내용(제한구분)", "상세사유", "업데이트날짜"]
     else:
         tail_cols = ["등재상품구분", "락구분", "제한유형", "제한사유수", "사유그룹", "50%(일반) 사유", "100%(집중) 사유", "통합제한사유"]
@@ -4217,7 +4523,6 @@ def render_blacklist_explorer_tab(
         f"📋 검색 결과 종목표 ({len(filtered_df):,}종목)",
         f"📊 수동락/자동락 · 사유별 집계 현황 ({len(reason_options)}개 사유)",
     ])
-
     with bl_sub1:
         if not filtered_df.empty:
             col_cfg = {
@@ -4291,8 +4596,8 @@ def render_blacklist_explorer_tab(
             key="bl_agg_scope_radio",
         )
         is_cur_scope = agg_mode.startswith("현재 필터")
-        lock_sum_df = build_filtered_lock_summary(filtered_df, mode=mode) if is_cur_scope else bundle["lock_summary_df"]
-        sum_df = build_filtered_reason_summary(filtered_df, mode=mode) if is_cur_scope else bundle["reason_summary_df"]
+        lock_sum_df = build_filtered_lock_summary(filtered_df, mode=summary_mode) if is_cur_scope else bundle_lock_summary_df
+        sum_df = build_filtered_reason_summary(filtered_df, mode=summary_mode) if is_cur_scope else bundle_reason_summary_df
 
         if not lock_sum_df.empty:
             st.markdown("**1) 수동락 · 복합락 · 자동락 분류별 집계**")
@@ -4331,7 +4636,7 @@ def render_blacklist_explorer_tab(
             with sc2:
                 top_chart_df = sum_df.head(12).iloc[::-1]
                 fig_bl = go.Figure()
-                if mode == "single":
+                if summary_mode == "single":
                     fig_bl.add_trace(go.Bar(
                         y=top_chart_df["제한사유"],
                         x=top_chart_df["전체 고유종목수"],
@@ -4539,6 +4844,7 @@ def render_rights_lock_tab(
     sheet_name=DEFAULT_BLACKLIST_SHEET_NAME,
     rights_sheet=DEFAULT_RIGHTS_SHEET_NAME,
     sa_json_override="",
+    blacklist_100_sheet=None,
 ):
     """'📅 권리락설정 현황' 전용 탭 렌더링 (비공개 구글 시트 '권리락설정' 실시간 조회·필터·시세병합·엑셀 내보내기)"""
     rt_bundle = (bl_data or {}).get("rights") or _empty_rights_bundle(rights_sheet)
@@ -4558,6 +4864,7 @@ def render_rights_lock_tab(
                 load_active_blacklist(
                     sheet_url=sheet_url, preferred_sheet=sheet_name, rights_sheet=rights_sheet,
                     force_refresh=True, sa_json_override=sa_json_override,
+                    blacklist_100_sheet=blacklist_100_sheet,
                 )
             st.rerun()
         return
@@ -4576,6 +4883,7 @@ def render_rights_lock_tab(
             refreshed = load_active_blacklist(
                 sheet_url=sheet_url, preferred_sheet=sheet_name, rights_sheet=rights_sheet,
                 force_refresh=True, sa_json_override=sa_json_override,
+                blacklist_100_sheet=blacklist_100_sheet,
             )
             if refreshed.get("loaded"):
                 try:
@@ -7414,6 +7722,8 @@ def evaluate_integrated_rms(naver, dart, params, news_data=None, krx_cls=None, b
     bl_summary_line = "블랙리스트 구글 시트 미연동"
     if bl_info and bl_info.get("loaded"):
         lk_tag = f" [{bl_info['lock_label']}]" if bl_info.get("lock_key") not in (None, "none") else ""
+        rt_act = bl_info.get("rights_active") or []
+        rt_up = bl_info.get("rights_upcoming") or []
         if bl_info.get("mode") == "single":
             if bl_info["in_50"]:
                 det_s = (" / 사유: " + ", ".join(bl_info["details_50"])) if bl_info.get("details_50") else ""
@@ -7425,8 +7735,22 @@ def evaluate_integrated_rms(naver, dart, params, news_data=None, krx_cls=None, b
                 )
             else:
                 bl_summary_line = f"{bl_info['base_date']} 기준 | 미등재 (정상)"
-        rt_act = bl_info.get("rights_active") or []
-        rt_up = bl_info.get("rights_upcoming") or []
+        else:
+            # dual(50% 일반상품 + 100% 집중투자 상품) — 사이드바에서 선택한 상품 유형에 맞춰 안내
+            s50 = ("등재(" + ", ".join(bl_info["reasons_50"]) + ")") if bl_info["in_50"] else "미등재"
+            s100 = ("등재(" + ", ".join(bl_info["reasons_100"]) + ")") if bl_info["in_100"] else "미등재"
+            bl_summary_line = f"{bl_info['base_date']} 기준{lk_tag} | 50%(일반): {s50} / 100%(집중): {s100}"
+            is_100_sel = ("100%" in str(params.get("product_type", "")))
+            if is_100_sel and bl_info["in_100"]:
+                det100 = (" / 사유: " + ", ".join(bl_info.get("details_100") or [])) if bl_info.get("details_100") else ""
+                extra_warnings.insert(0, f"🚫 블랙리스트 등재({bl_info['base_date']} · 100% 집중상품): " + ", ".join(bl_info["reasons_100"]) + det100)
+            elif (not is_100_sel) and bl_info["in_50"]:
+                det50 = (" / 사유: " + ", ".join(bl_info.get("details_50") or [])) if bl_info.get("details_50") else ""
+                extra_warnings.insert(0, f"🚫 블랙리스트 등재({bl_info['base_date']} · 50% 일반상품): " + ", ".join(bl_info["reasons_50"]) + det50)
+            elif bl_info["in_50"] or bl_info["in_100"]:
+                other_tag = "100% 집중상품" if bl_info["in_100"] else "50% 일반상품"
+                other_rs = bl_info["reasons_100"] if bl_info["in_100"] else bl_info["reasons_50"]
+                extra_warnings.append(f"ℹ️ 타 상품군({other_tag}) 블랙리스트 등재({bl_info['base_date']}): " + ", ".join(other_rs))
         if rt_act:
             rt_txt = "; ".join([f"({r['락코드']}){r['락설정내용']}({r['설정일']}~{r['해지일']})" for r in rt_act[:3]])
             bl_summary_line += f" | 권리락설정 적용중: {rt_txt}"
@@ -7435,19 +7759,6 @@ def evaluate_integrated_rms(naver, dart, params, news_data=None, krx_cls=None, b
             rt_txt = "; ".join([f"({r['락코드']}){r['락설정내용']}({r['설정일']}~{r['해지일']})" for r in rt_up[:3]])
             bl_summary_line += f" | 권리락설정 적용예정: {rt_txt}"
             extra_warnings.insert(0, f"🟡 권리락설정 적용예정: {rt_txt}")
-        else:
-            s50 = ("등재(" + ", ".join(bl_info["reasons_50"]) + ")") if bl_info["in_50"] else "미등재"
-            s100 = ("등재(" + ", ".join(bl_info["reasons_100"]) + ")") if bl_info["in_100"] else "미등재"
-            bl_summary_line = f"{bl_info['base_date']} 기준{lk_tag} | 50%(일반): {s50} / 100%(집중): {s100}"
-            is_100_sel = ("100%" in str(params.get("product_type", "")))
-            if is_100_sel and bl_info["in_100"]:
-                extra_warnings.insert(0, f"🚫 블랙리스트 등재({bl_info['base_date']} · 100% 집중상품): " + ", ".join(bl_info["reasons_100"]))
-            elif (not is_100_sel) and bl_info["in_50"]:
-                extra_warnings.insert(0, f"🚫 블랙리스트 등재({bl_info['base_date']} · 50% 일반상품): " + ", ".join(bl_info["reasons_50"]))
-            elif bl_info["in_50"] or bl_info["in_100"]:
-                other_tag = "100% 집중상품" if bl_info["in_100"] else "50% 일반상품"
-                other_rs = bl_info["reasons_100"] if bl_info["in_100"] else bl_info["reasons_50"]
-                extra_warnings.append(f"ℹ️ 타 상품군({other_tag}) 블랙리스트 등재({bl_info['base_date']}): " + ", ".join(other_rs))
 
     # 최근 중요이슈 기사 기반 선제 경보 연동
     news_summary_line = "중요이슈 기사 미탐지"
@@ -7688,11 +7999,14 @@ with st.sidebar:
     st.subheader("🚫 비공개 구글 시트 연동 (방법 A)")
     st.session_state.setdefault("bl_gsheet_url_input", DEFAULT_BLACKLIST_SHEET_URL)
     st.session_state.setdefault("bl_gsheet_name_input", DEFAULT_BLACKLIST_SHEET_NAME)
+    st.session_state.setdefault("bl_gsheet_100_name_input", DEFAULT_BLACKLIST_100_SHEET_NAME)
     st.session_state.setdefault("rt_gsheet_name_input", DEFAULT_RIGHTS_SHEET_NAME)
     st.session_state.setdefault("bl_sa_json_input", "")
     # 환경변수가 빈 문자열이거나 이전 화면에서 빈 값이 들어온 경우 기본 시트명으로 복원
     if not str(st.session_state.get("bl_gsheet_name_input") or "").strip():
         st.session_state["bl_gsheet_name_input"] = DEFAULT_BLACKLIST_SHEET_NAME
+    if not str(st.session_state.get("bl_gsheet_100_name_input") or "").strip():
+        st.session_state["bl_gsheet_100_name_input"] = DEFAULT_BLACKLIST_100_SHEET_NAME
     if not str(st.session_state.get("rt_gsheet_name_input") or "").strip():
         st.session_state["rt_gsheet_name_input"] = DEFAULT_RIGHTS_SHEET_NAME
     if not str(st.session_state.get("bl_gsheet_url_input") or "").strip():
@@ -7707,8 +8021,17 @@ with st.sidebar:
             help="구글 시트 일반 액세스를 '제한됨(액세스 권한이 있는 사용자만)' 그대로 두고 서비스계정 이메일만 '뷰어'로 추가해 연동합니다.",
         )
         sh_c1, sh_c2 = st.columns(2)
-        sh_c1.text_input("블랙리스트 시트명", key="bl_gsheet_name_input", help="기본값: 블랙리스트_검색")
-        sh_c2.text_input("권리락설정 시트명", key="rt_gsheet_name_input", help="기본값: 권리락설정")
+        sh_c1.text_input(
+            "블랙리스트(50%) 시트명",
+            key="bl_gsheet_name_input",
+            help="기본값: 블랙리스트_검색 — 실제 탭 이름이 '블랙리스트_검색(50%)'이면 이름으로 자동 인식해 읽습니다.",
+        )
+        sh_c2.text_input(
+            "블랙리스트(100%) 시트명",
+            key="bl_gsheet_100_name_input",
+            help="기본값: 블랙리스트_검색(100%) — 해당 시트가 없거나 비어 있어도 50%·권리락설정은 그대로 로딩됩니다.",
+        )
+        st.text_input("권리락설정 시트명", key="rt_gsheet_name_input", help="기본값: 권리락설정")
         if bl_sheet_url.strip().startswith("http"):
             st.markdown(f"👉 [원본 구글 스프레드시트 열기]({bl_sheet_url.strip()})")
 
@@ -7716,7 +8039,7 @@ with st.sidebar:
         if _env_sa_check:
             st.caption(f"🔐 **서비스계정 연결 준비됨** ({_env_sa_src})")
             st.code(_env_sa_check["client_email"], language=None)
-            st.caption("↑ 구글 시트 [공유]에 이 이메일을 '뷰어'로 추가하면 `블랙리스트_검색` · `권리락설정` 2개 시트를 즉시 읽어옵니다.")
+            st.caption("↑ 구글 시트 [공유]에 이 이메일을 '뷰어'로 추가하면 `블랙리스트_검색(50%)` · `블랙리스트_검색(100%)` · `권리락설정` 시트를 즉시 읽어옵니다.")
         elif _env_sa_err:
             st.warning(
                 f"⚠️ **서비스계정 값은 설정되어 있지만 해석하지 못했습니다** ({_env_sa_src})  \n"
@@ -7744,6 +8067,7 @@ with st.sidebar:
 
     bl_sheet_url_cur = st.session_state.get("bl_gsheet_url_input", DEFAULT_BLACKLIST_SHEET_URL)
     bl_sheet_name_cur = st.session_state.get("bl_gsheet_name_input", DEFAULT_BLACKLIST_SHEET_NAME)
+    bl_100_sheet_name_cur = st.session_state.get("bl_gsheet_100_name_input", DEFAULT_BLACKLIST_100_SHEET_NAME)
     rt_sheet_name_cur = st.session_state.get("rt_gsheet_name_input", DEFAULT_RIGHTS_SHEET_NAME)
     bl_sa_json_cur = st.session_state.get("bl_sa_json_input", "")
 
@@ -7752,22 +8076,29 @@ with st.sidebar:
         type="primary",
         use_container_width=True,
         key="btn_sync_bl_gsheet",
-        help="비공개 구글 스프레드시트에서 '블랙리스트_검색'과 '권리락설정' 2개 시트를 동시에 즉시 업데이트합니다.",
+        help="비공개 구글 스프레드시트에서 '블랙리스트_검색(50%)' + '블랙리스트_검색(100%)' + '권리락설정' 시트를 values:batchGet 1회로 동시에 즉시 업데이트합니다.",
     )
     if force_bl_sync:
-        with st.spinner("☁️ 비공개 구글 시트(블랙리스트_검색 + 권리락설정) 동기화 중..."):
+        with st.spinner("☁️ 비공개 구글 시트(블랙리스트 50% + 100% + 권리락설정) 동기화 중..."):
             bl_data = load_active_blacklist(
                 sheet_url=bl_sheet_url_cur,
                 preferred_sheet=bl_sheet_name_cur,
                 rights_sheet=rt_sheet_name_cur,
                 force_refresh=True,
                 sa_json_override=bl_sa_json_cur,
+                blacklist_100_sheet=bl_100_sheet_name_cur,
             )
         if bl_data.get("loaded"):
             _rt_st = (bl_data.get("rights") or {}).get("stats") or {}
             try:
+                if bl_data.get("mode") == "dual":
+                    _toast_bl = (
+                        f"블랙리스트 50% {bl_data.get('count_50', 0):,}종목 · 100% {bl_data.get('count_100', 0):,}종목"
+                    )
+                else:
+                    _toast_bl = f"블랙리스트 {bl_data['total_unique']:,}종목"
                 st.toast(
-                    f"✅ 업데이트 완료: 블랙리스트 {bl_data['total_unique']:,}종목 · 권리락설정 {_rt_st.get('total_rows', 0):,}건",
+                    f"✅ 업데이트 완료: {_toast_bl} · 권리락설정 {_rt_st.get('total_rows', 0):,}건",
                     icon="✅",
                 )
             except Exception:
@@ -7780,6 +8111,7 @@ with st.sidebar:
             rights_sheet=rt_sheet_name_cur,
             force_refresh=False,
             sa_json_override=bl_sa_json_cur,
+            blacklist_100_sheet=bl_100_sheet_name_cur,
         )
 
     if bl_data.get("loaded"):
@@ -7789,9 +8121,20 @@ with st.sidebar:
             f"• 권리락설정: **{_rt_st.get('total_rows', 0):,}건** (적용중 {_rt_st.get('active_cnt', 0):,} / 예정 {_rt_st.get('upcoming_cnt', 0):,})"
             if _rt_b.get("loaded") else "• 권리락설정: 시트 미확인"
         )
+        if bl_data.get("mode") == "dual":
+            _bl_cnt_line = (
+                f"• 블랙리스트: **{bl_data['total_unique']:,}종목** "
+                f"(50% `{bl_data.get('sheet_50_name', '-')}` {bl_data.get('count_50', 0):,}종목 / "
+                f"100% `{bl_data.get('sheet_100_name', '-')}` {bl_data.get('count_100', 0):,}종목)"
+            )
+        else:
+            _bl_cnt_line = (
+                f"• 블랙리스트: **{bl_data['total_unique']:,}종목** (`{bl_data.get('sheet_name', '-')}`) · "
+                f"100% 시트(`{bl_100_sheet_name_cur}`) 없음·비어 있음(0종목)"
+            )
         st.caption(
             f"✅ 기준일: **{bl_data['base_date']}** ({bl_data['source_label']})  \n"
-            f"• 블랙리스트: **{bl_data['total_unique']:,}종목** (`{bl_data.get('sheet_name', '-')}`)  \n"
+            f"{_bl_cnt_line}  \n"
             f"{rt_line}  \n"
             f"🕒 동기화: {bl_data.get('updated_at', '-')}"
         )
@@ -8637,6 +8980,7 @@ with main_tab_bl:
         sheet_name=bl_sheet_name_cur,
         rights_sheet=rt_sheet_name_cur,
         sa_json_override=bl_sa_json_cur,
+        blacklist_100_sheet=bl_100_sheet_name_cur,
     )
 
 with main_tab_rt:
@@ -8646,4 +8990,5 @@ with main_tab_rt:
         sheet_name=bl_sheet_name_cur,
         rights_sheet=rt_sheet_name_cur,
         sa_json_override=bl_sa_json_cur,
+        blacklist_100_sheet=bl_100_sheet_name_cur,
     )
