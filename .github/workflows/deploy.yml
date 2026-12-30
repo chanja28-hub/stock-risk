@@ -31,6 +31,9 @@ jobs:
             name: stock-risk
             app: python@3.9
             options:
+            env:
+          name: DART_API_KEY
+          value: ${{ secrets.DART_API_KEY }}
               ports: 8501
               start: streamlit run app.py --server.port 8501 --server.address 0.0.0.0 --server.headless true --server.fileWatcherType none --browser.gatherUsageStats false
               install: pip install -r requirements.txt
